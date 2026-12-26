@@ -1,18 +1,76 @@
 #!/usr/bin/env bash
 # Work must be traceable to a worklog item or ticket (branch-discipline plan,
 # 2026-07-25). Install: git config core.hooksPath hooks
+#
+# Compaction is log maintenance, not a work item (spec section 7). A commit
+# with no ULID and no ticket is accepted only when it is authored by the
+# compaction bot and every path is a work log or a generated doc. The subject
+# line is not the signal: "evict to archive" and "compact through <watermark>"
+# are the same kind of commit, and a person using either sentence still fails.
+#
+# Git calls this with the message file. CI calls it as `commit-msg --commit
+# <sha>` because the message file alone cannot see that commit's author or
+# paths (and `git diff --cached` is empty in a checkout).
 set -euo pipefail
 
 fail() { echo "worklog: $*" >&2; exit 1; }
 
-# Merge commits aren't new work. MERGE_HEAD is git's own signal that a merge
-# commit is being created -- present here for the same reason it's present
-# in pre-commit's branch guard.
-[ -f "$(git rev-parse --git-path MERGE_HEAD)" ] && exit 0
+mode=message
+target=${1:?commit-msg: message file or --commit <sha>}
+if [ "$target" = "--commit" ]; then
+  mode=commit
+  target=${2:?commit-msg: --commit requires a sha}
+else
+  # Merge commits aren't new work. MERGE_HEAD is git's own signal that a
+  # merge commit is being created -- present here for the same reason it's
+  # present in pre-commit's branch guard. CI excludes merges with
+  # --no-merges and passes --commit, so this early exit is the local hook.
+  [ -f "$(git rev-parse --git-path MERGE_HEAD)" ] && exit 0
+fi
 
-python3 - "$1" <<'PY' || fail "commit message must reference a worklog item (26-char ULID) or a ticket (#123) -- see: worklog show <id>. Merge commits are exempt."
-import re, sys
-msg = open(sys.argv[1], encoding="utf-8").read()
-sys.exit(0 if (re.search(r'\b[0-9A-HJKMNP-TV-Z]{26}\b', msg) or
-               re.search(r'#\d+', msg)) else 1)
+python3 - "$mode" "$target" <<'PY' || fail "commit message must reference a worklog item (26-char ULID) or a ticket (#123) -- see: worklog show <id>. Merge commits are exempt. A worklog-bot compaction commit that only touches the logs, the roadmap and docs/.index is exempt."
+import os, re, subprocess, sys
+
+mode, target = sys.argv[1], sys.argv[2]
+ULID = re.compile(r"\b[0-9A-HJKMNP-TV-Z]{26}\b")
+TICKET = re.compile(r"#\d+")
+BOT = "worklog-bot@users.noreply.github.com"
+LOGS = {".work/todo.jsonl", ".work/done.jsonl", ".work/archive.jsonl"}
+# What compaction regenerates: roadmap-render, ia-inventory, ia-manifest.
+# Hand-written records (docs/plans/, docs/adr/) are not on this list. The
+# author email is self-asserted, so it is a label, not authentication.
+DERIVED = ("docs/roadmap.md", "docs/roadmap/", "docs/.index/")
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True)
+
+def referenced(msg):
+    return ULID.search(msg) or TICKET.search(msg)
+
+def allowed(path):
+    return path in LOGS or path.startswith(DERIVED)
+
+def compaction(email, paths):
+    # Author and paths, never the subject. An empty commit is not compaction.
+    return email == BOT and bool(paths) and all(allowed(p) for p in paths)
+
+if mode == "commit":
+    msg = git("log", "-1", "--format=%B", target)
+else:
+    with open(target, encoding="utf-8") as fh:
+        msg = fh.read()
+if referenced(msg):
+    sys.exit(0)  # paths are read only when needed: one may not decode
+# --no-renames: a rename lists both paths, so a move into docs/ still names
+# the file it came from.
+if mode == "commit":
+    email = git("log", "-1", "--format=%ae", target).strip()
+    raw = git("diff-tree", "-z", "--no-commit-id", "--name-only", "--no-renames",
+              "--root", "-r", target)
+else:
+    email = os.environ.get("GIT_AUTHOR_EMAIL", "")
+    raw = git("diff", "--cached", "-z", "--name-only", "--no-renames")
+
+paths = [p for p in raw.split("\0") if p]
+sys.exit(0 if compaction(email, paths) else 1)
 PY

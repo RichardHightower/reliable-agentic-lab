@@ -95,10 +95,10 @@ Legacy `type` events are left for the fold to normalize.
 ### 4. Merge integrity
 
 Runs only when a merge is in flight (`WORKLOG_MERGE_COMMIT` or
-`MERGE_HEAD`) and `bin/compact.py` exists.
+`MERGE_HEAD`) and `bin/wiki-ticket/compact.py` exists.
 
 ```text
-python3 bin/compact.py --merge-check .work/todo.jsonl .work/done.jsonl
+python3 bin/wiki-ticket/compact.py --merge-check .work/todo.jsonl .work/done.jsonl
 ```
 
 A union merge can resurrect lines a compaction just deleted, or land two
@@ -107,7 +107,7 @@ by hand, then `git merge --continue` or `git merge --abort`.
 
 ### 5. Roadmap freshness
 
-Runs only when `bin/render_roadmap.py` and `docs/roadmap.md` both exist.
+Runs only when `bin/wiki-ticket/render_roadmap.py` and `docs/roadmap.md` both exist.
 Renders to a temp file and diffs. Fail means the file is stale or was
 hand-edited. Fix: `worklog roadmap-render`, and commit the log and the
 roadmap together.
@@ -120,12 +120,12 @@ repository does not have it, so the step is skipped.
 
 ### 7. ADRs (guarded)
 
-Runs `worklog adr check` only if `docs/adr/` exists and `bin/worklog` is
+Runs `worklog adr check` only if `docs/adr/` exists and `bin/wiki-ticket/worklog` is
 executable. This repository has no `docs/adr/`, so the step is skipped.
 
 ### 8. IA gates (guarded)
 
-Runs only if `bin/ia.py` exists, `bin/worklog` is executable, **and**
+Runs only if `bin/wiki-ticket/ia.py` exists, `bin/wiki-ticket/worklog` is executable, **and**
 `docs/.index/` exists. The extra directory check is the opt-in: a scaffold
 gets `bin/` from the plugin but has never generated an index, and must not
 be blocked on its first commit. This repository has no `docs/.index/`, so
@@ -135,12 +135,12 @@ When it does run, these are hard fails:
 
 - `worklog ia-normalize --check`
 - `worklog ia-inventory --check`
-- `worklog ia-render --check` if `bin/ia_render.py` exists
+- `worklog ia-render --check` if `bin/wiki-ticket/ia_render.py` exists
 
 These warn only:
 
-- `worklog trace-check` if `bin/ia_graph.py` exists
-- `worklog doc-verify --staged --strict` if `bin/doc_verify.py` exists
+- `worklog trace-check` if `bin/wiki-ticket/ia_graph.py` exists
+- `worklog doc-verify --staged --strict` if `bin/wiki-ticket/doc_verify.py` exists
 
 `trace-check` stays warn-level here forever; `--strict` is the release
 gate. `doc-verify` is scoped to documents this commit touches, not the
@@ -163,7 +163,7 @@ are not new work.
 | Branch guard | yes, locally |
 | Conflict markers | yes |
 | `.work/*.jsonl` trailing newline and schema | yes |
-| Merge integrity via `bin/compact.py` | yes, during a merge |
+| Merge integrity via `bin/wiki-ticket/compact.py` | yes, during a merge |
 | `docs/roadmap.md` freshness | yes |
 | Fold tests | no, no `tests/test_fold.py` |
 | ADR check | no, no `docs/adr/` |

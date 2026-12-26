@@ -11,6 +11,7 @@ roadmap, change the work items.
 """
 import hashlib
 import json
+import re
 import os
 import sys
 import time
@@ -20,6 +21,10 @@ import ulid
 from fold import fold, CLOSED_STATUSES, OPEN_STATUSES
 
 PATHS = (".work/todo.jsonl", ".work/done.jsonl")
+# Folded together with PATHS (#201): rows, counts, source_hash and the
+# provenance stamp are a function of todo+done+archive, so moving a closed
+# snapshot from done.jsonl into the archive (an eviction) changes nothing.
+ARCHIVE_PATHS = (".work/archive.jsonl",)
 KINDS = ("feature", "bug", "ops", "triage")  # fixed order: deterministic mix
 # ponytail: paths hardcoded to spec defaults; parse .work/config.yml when
 # someone actually changes paths: (stdlib has no yaml).
@@ -52,6 +57,52 @@ def top_event(paths):
     return top
 
 
+_ULID = re.compile(r"[0-7][0-9A-HJKMNP-TV-Z]{25}")
+
+
+def _is_ulid(value):
+    return isinstance(value, str) and bool(_ULID.fullmatch(value))
+
+
+def provenance_event(paths):
+    """The event derived docs are stamped with: {"ev", "git"} or None.
+
+    Like top_event, except that a line the compactor wrote counts as the
+    event it folded, not as itself (#201). compact.py stamps every snapshot,
+    conflict and compact line with `prov_ev` and `prov_git`: the provenance
+    of the log it read. Folding the log into snapshots then leaves the
+    roadmap's `generated_at` and `git_hash` where they were, so a
+    compaction commit touches only `.work/` and needs no re-render. A
+    compactor line without `prov_ev` (written before #201) still counts as
+    itself, so an old log renders exactly as it did.
+
+    top_event and max_ev are unchanged: compaction's watermark must stay
+    the newest raw ULID.
+    """
+    best = None
+    for path in paths:
+        try:
+            fh = open(path, encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        with fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                    e, g = ev.get("ev"), ev.get("git")
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if ev.get("actor") == "compactor" and _is_ulid(ev.get("prov_ev")):
+                    e, g = ev["prov_ev"], ev.get("prov_git")
+                if isinstance(e, str) and (best is None or e > best["ev"]):
+                    best = {"ev": e}
+                    if g:
+                        best["git"] = g
+    return best
+
+
 def max_ev(paths):
     """Newest event ULID across the input files; None on an empty log."""
     top = top_event(paths)
@@ -82,8 +133,12 @@ def open_blockers(item, items):
     out = []
     for dep in item.get("depends_on") or []:
         blocker = items.get(dep)
-        if blocker is None or blocker.get("status") not in CLOSED_STATUSES:
-            out.append(ref(blocker) if blocker else dep[:8])
+        if blocker is not None and blocker.get("_orphan"):
+            blocker = None
+        if blocker is None:
+            out.append(f"{dep[:8]} (missing)")
+        elif blocker.get("status") not in CLOSED_STATUSES:
+            out.append(ref(blocker))
     return out
 
 
@@ -102,6 +157,27 @@ def epic_members(eid, items):
     return [i for i in items.values()
             if i.get("level") != "epic" and i.get("status") != "cancelled"
             and root_epic_id(i["id"], items) == eid]
+
+
+def finished_epic_ids(items, sec, prereqs):
+    """Open epics in this section whose members are all done.
+
+    Those epics have no open rows, so they never enter the open-item bucket.
+    Keep the heading: "N of N done" and an empty table.
+    """
+    found = []
+    for item in items.values():
+        if item.get("level") != "epic" or item.get("status") not in OPEN_STATUSES:
+            continue
+        if section(item, prereqs) != sec:
+            continue
+        members = epic_members(item["id"], items)
+        if not members:
+            continue
+        if any(m.get("status") in OPEN_STATUSES for m in members):
+            continue
+        found.append(item["id"])
+    return found
 
 
 def kind_mix(members):
@@ -130,17 +206,28 @@ def row(i, items):
 VIZ_ALL = ("deps", "hierarchy", "gantt")
 
 
-def render(paths=PATHS, viz="deps,hierarchy"):
+def render(paths=PATHS, viz="deps,hierarchy", archive_paths=None):
     # Default MUST match cmd_roadmap_render's --viz default: the pre-commit
-    # freshness gate diffs bare `python3 bin/render_roadmap.py` output against
+    # freshness gate diffs bare `python3 bin/wiki-ticket/render_roadmap.py` output against
     # the file worklog wrote.
-    r = fold(paths)
+    if archive_paths is None:
+        # A caller rendering other files gets no archive unless it names one.
+        archive_paths = ARCHIVE_PATHS if tuple(paths) == PATHS else ()
+    # The archive is folded in too (#201): eviction moves old closed
+    # snapshots out of done.jsonl, and a roadmap folded from todo+done
+    # alone would change (epic "N of M done" counts, source_hash) on every
+    # compaction that evicts, although no item changed. The union fold is
+    # what compaction verifies is unchanged, so the roadmap is stable
+    # across compaction.
+    present = [p for p in archive_paths if os.path.exists(p)]
+    r = fold(list(paths) + present)
     items = r.items
 
     src = json.dumps(sorted(items.values(), key=lambda i: i["id"]),
                      sort_keys=True, separators=(",", ":"))
     source_hash = hashlib.sha256(src.encode()).hexdigest()[:8]
-    top = top_event(paths)
+    # Same files as compact.py reads for prov_ev (#201, council F4).
+    top = provenance_event(list(paths) + present)
     gen = (time.strftime("%Y-%m-%dT%H:%M:%SZ",
                          time.gmtime(ulid.timestamp_ms(top["ev"]) / 1000))
            if top else "never")
@@ -172,13 +259,16 @@ def render(paths=PATHS, viz="deps,hierarchy"):
         "wiki_key: roadmap",
         "doc_type: roadmap",
         "truth_state: current",
-        f"source_hash: {source_hash}",
+        f'source_hash: "{source_hash}"',
         f"generated_at: {gen}",
-        # Quoted, and that is not cosmetic. Events carry the SHORT sha, and
-        # ia._scalar coerces an all-digit value to int before it considers
-        # quotes -- so roughly one short sha in 27 would be read back as an
-        # integer, and one with a leading zero would come back corrupted but
-        # still sha-shaped. Quoting reaches the quote-strip branch first.
+        # source_hash above and git_hash below are both quoted, and that is
+        # not cosmetic. Events carry the SHORT sha, and source_hash is a hex
+        # digest prefix; either can be all digits. ia._scalar reads an
+        # all-digit value without a leading zero as an int before it
+        # considers quotes, so roughly one short sha in 27 would come back as
+        # an integer. Before #209 a leading zero was lost too: source_hash
+        # 03087172 was indexed as 3087172. Quoting reaches the quote-strip
+        # branch first.
     ] + ([f'git_hash: "{commit}"'] if commit else []) + [
         "---",
         "",
@@ -197,12 +287,14 @@ def render(paths=PATHS, viz="deps,hierarchy"):
     for sec in ("Now", "Next", "Later"):
         bucket = [i for i in open_non_epic if section(i, items) == sec]
         lines += ["", f"## {sec}"]
-        if not bucket:
-            lines += ["", "_Nothing here._"]
-            continue
         groups = {}
         for i in bucket:
             groups.setdefault(root_epic_id(i["id"], items), []).append(i)
+        for eid in finished_epic_ids(items, sec, items):
+            groups.setdefault(eid, [])
+        if not groups:
+            lines += ["", "_Nothing here._"]
+            continue
         for eid in sorted(groups, key=lambda e: e or "~"):  # "~" sorts no-epic last
             epic = items.get(eid) if eid else None
             lines.append("")
@@ -250,6 +342,25 @@ def render(paths=PATHS, viz="deps,hierarchy"):
 
     attention = []
     for iid, c in r.conflicts():
+        if c.get("kind") == "combine":
+            vals = []
+            for e in c.get("values") or []:
+                if e.get("value") not in vals:
+                    vals.append(e.get("value"))
+            attention.append(
+                f"- **{ref(items[iid])}** — `{c.get('field', '?')}` has parallel "
+                f"values, none applied: "
+                + ", ".join(f"`{v}`" for v in vals)
+                + f". Resolve with `worklog resolve {iid} --field "
+                f"{c.get('field', '?')} --value VALUE --reason REASON`.")
+            continue
+        if c.get("kind") == "late":
+            attention.append(
+                f"- **{ref(items[iid])}** — a late change by "
+                f"{c.get('by') or 'unknown'} reached this closed item and is "
+                f"held, not applied. Decide with `worklog resolve {iid} --field "
+                f"{c.get('field', '?')} --reason REASON [--apply]`.")
+            continue
         attention.append(
             f"- **{ref(items[iid])}** — `{c.get('field', '?')}` conflicts: "
             f"local `{c.get('local', '?')}`, remote `{c.get('remote', '?')}`. "
@@ -266,7 +377,7 @@ def render(paths=PATHS, viz="deps,hierarchy"):
          and not any(m.get("status") in OPEN_STATUSES for m in epic_members(i["id"], items))),
         key=lambda i: i["id"])
     for e in stale_epics:
-        attention.append(f"- **{ref(e)}** {e.get('title', '')} — no open children left; close the epic.")
+        attention.append(f"- **{ref(e)}** {e.get('title', '')} — no open children left; see `worklog readiness {e['id']}`.")
     if attention:
         lines += ["", "## Needs attention", ""] + attention
 

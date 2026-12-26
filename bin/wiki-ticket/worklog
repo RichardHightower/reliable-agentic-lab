@@ -2,15 +2,17 @@
 """
 worklog -- CLI entry point. WORKLOG-SPEC section 12.
 
-Implemented: add, update, close, reopen, link, show, list, fold, plan-capture,
-             roadmap-render, roadmap-snapshot, wiki-add, compact,
+Implemented: add, update, close, reopen, link, checkpoint, show, smoke,
+             session-check, list, fold, plan-capture,
+             roadmap-render, roadmap-snapshot, wiki-add, wiki-record, wiki-get, wiki-plan,
+             triggers, compact,
              status (daily|weekly|timecard),
              ingest, conflict, resolve (pull side, sections 10.2 and 10.6),
-             sync (dispatcher: bin/sync_dispatch.py), adapter init|check,
+             sync (dispatcher: bin/wiki-ticket/sync_dispatch.py), adapter init|check,
              adopt (absorb a remote ticket that has no worklog marker),
              dedupe (marker copies on the tracker; default dry-run),
              promote (classifier suggestion -> create event, taxonomy §6.4),
-             adr new|list|check (docs/adr, bin/adr.py, schema/adr.schema.json).
+             adr new|list|check (docs/adr, bin/wiki-ticket/adr.py, schema/adr.schema.json).
 No stubs remain.
 
 Taxonomy (docs/plans/2026-07-18-work-taxonomy.md): items carry `level`
@@ -22,17 +24,22 @@ triages it (never silently `feature`).
 
 Nothing else in the repo may write to .work/*.jsonl (invariant 15.4).
 """
-import argparse, glob, json, os, re, sys, time
+import argparse, glob, json, os, re, sys, time, fcntl
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ulid
 import item_fields
+import published
+import triggers
+import wiki_flavor
 from fold import (fold, FoldResult, read_lines, dedupe_and_sort, external_owners,
                   OPEN_STATUSES, CLOSED_STATUSES, LEGACY_TYPE_MAP)
 
 LOG = ".work/todo.jsonl"
-PATHS = (".work/todo.jsonl", ".work/done.jsonl")
-MAX_BODY = 2048  # derived from PIPE_BUF (section 8.3). Not a setting.
-VERSION = "0.24.9"  # kept in step with plugin/.claude-plugin/plugin.json by tests/test_plugin.py
+PATHS = (".work/todo.jsonl", ".work/done.jsonl", ".work/archive.jsonl")
+MAX_BODY = 2048  # body UTF-8 bytes; derived from PIPE_BUF (section 8.3). Not a setting.
+MAX_LINE = 4096  # POSIX PIPE_BUF; the whole encoded event must fit for atomicity.
+LOCK = ".work/.lock"
+VERSION = "0.25.3"  # kept in step with plugin/.claude-plugin/plugin.json by tests/test_plugin.py
 
 
 _warned_concurrent = False
@@ -64,24 +71,41 @@ def append(event):
     Also self-heals a missing trailing newline on the existing file (a hand
     edit the hook hasn't caught yet): appending without the repair would fuse
     two events into one unparseable line and lose both (section 8.2).
+
+    Holds `.work/.lock` so a concurrent compact cannot os.replace the inode
+    this write is targeting (spec §8.3).
     """
-    if len(event.get("set", {}).get("body", "")) > MAX_BODY:
+    body = event.get("set", {}).get("body", "")
+    if isinstance(body, str) and len(body.encode("utf-8")) > MAX_BODY:
         sys.exit(f"worklog: body exceeds {MAX_BODY}B; put prose in the plan doc")
     _warn_concurrent_sessions()
     line = json.dumps(event, separators=(",", ":"), sort_keys=True) + "\n"
-    fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    raw = line.encode("utf-8")
+    if len(raw) > MAX_LINE:
+        sys.exit(f"worklog: event exceeds {MAX_LINE}B atomicity envelope "
+                 "(PIPE_BUF); shorten the title or the resolution, or move "
+                 "prose to the plan doc")
+    os.makedirs(os.path.dirname(LOG) or ".", exist_ok=True)
+    lock_fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644)
     try:
-        if os.fstat(fd).st_size:
-            rfd = os.open(LOG, os.O_RDONLY)
-            try:
-                os.lseek(rfd, -1, os.SEEK_END)
-                if os.read(rfd, 1) != b"\n":
-                    line = "\n" + line
-            finally:
-                os.close(rfd)
-        os.write(fd, line.encode())   # atomic under PIPE_BUF
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            if os.fstat(fd).st_size:
+                rfd = os.open(LOG, os.O_RDONLY)
+                try:
+                    os.lseek(rfd, -1, os.SEEK_END)
+                    if os.read(rfd, 1) != b"\n":
+                        raw = b"\n" + raw
+                finally:
+                    os.close(rfd)
+            n = os.write(fd, raw)
+            if n != len(raw):
+                sys.exit("worklog: short write; event not recorded")
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(lock_fd)
     return event
 
 
@@ -197,6 +221,54 @@ def cmd_add(a):
     print(item)
 
 
+CHILD_LEVEL = {"epic": "story", "story": "task", "task": "subtask",
+               "subtask": "subtask"}
+
+
+def cmd_delegate(a):
+    """HH-S-013. Create subtasks under a parent, each with a holder and an
+    empty checkpoint. Every holder is checked first; an unknown one writes
+    nothing and is named (FR-013, TR-008)."""
+    import checkpoint
+    folded = fold(PATHS)
+    parent = _resolve(a.parent, folded)
+    titles, holders = a.title or [], a.holder or []
+    if not titles or len(titles) != len(holders):
+        sys.exit("name each subtask with --title and its --holder, in pairs")
+    if parent.get("status") in CLOSED_STATUSES:
+        sys.exit(f"worklog: {parent['id']} is closed; reopen it before "
+                 "delegating")
+    if any(not t.strip() for t in titles):
+        sys.exit("worklog: a subtask title cannot be blank")
+    known = checkpoint.known_workers(folded.items,
+                                     os.path.join(".work", "config.yml"),
+                                     actor=a.actor)
+    unknown = [h for h in holders if h.strip() not in known]
+    if unknown:
+        sys.exit("unknown holder: %s. Known workers: %s"
+                 % (", ".join(unknown), ", ".join(sorted(known)) or "none"))
+    level = CHILD_LEVEL.get(parent.get("level") or "task", "subtask")
+    kind = parent.get("kind")
+    if kind not in KINDS:
+        kind = None
+    milestone = parent.get("milestone")
+    for title, holder in zip(titles, holders):
+        warn_ticket_refs(title)
+        item = ulid.new()
+        ev = base(item, "create", a.actor)
+        ev["set"] = {k: v for k, v in {
+            "level": level, "kind": kind, "milestone": milestone,
+            "title": title.strip(), "status": "todo",
+            "priority": parent.get("priority") or "P2",
+            "parent": parent["id"], "owner": holder.strip(),
+            "checkpoint_history": [],
+        }.items() if v is not None}
+        append(ev)
+        print("%s %s: holder %s, parent %s, no checkpoint: ask the "
+              "coordinator" % (item, title.strip(), holder.strip(),
+                               parent["id"]))
+
+
 def _require_item(item):
     """Reject empty/whitespace item ids before any log write (worklog 01KXXMCG41).
 
@@ -226,7 +298,7 @@ def _resolve(item, r=None):
     check) hand it in rather than folding the log twice -- the documented
     bulk-migration workflow links hundreds of items in a loop."""
     _require_item(item)
-    r = r or fold([LOG, ".work/done.jsonl"])
+    r = r or fold(PATHS)
     match = [i for k, i in r.items.items() if k.startswith(item)]
     if not match:
         sys.exit(f"worklog: no item matching {item}")
@@ -237,7 +309,8 @@ def _resolve(item, r=None):
 
 
 def cmd_update(a):
-    cur = _resolve(a.item)
+    r = fold(PATHS)
+    cur = _resolve(a.item, r)
     if a.kind is not None or a.milestone is not None or a.status is not None:
         # §2 rules hold on update too, against the item's current level.
         check_taxonomy(cur.get("level"), a.kind, a.milestone)
@@ -268,16 +341,276 @@ def cmd_update(a):
         ev["del"] = dele
     if not (ev.get("set") or ev.get("add") or ev.get("del")):
         sys.exit("worklog: nothing to update")
+    _record_base(ev, r)
     append(ev)
+
+
+def _record_base(ev, r):
+    """HH-001: name, per scalar field, the write this one replaces.
+
+    The fold uses it to tell an edit from a parallel write of the same
+    field. A field never written names the item's create or snapshot."""
+    based = {f: r.head(ev["item"], f) for f in ev.get("set") or {}}
+    based = {f: e for f, e in based.items() if e}
+    if based:
+        ev["base"] = based
+
+
+def open_descendants(items, root):
+    """Open items anywhere under `root` in the parent tree, ordered by id.
+
+    Descendants, not just children: a legacy log can hold a closed child
+    over an open grandchild, and that work is just as hidden by the close.
+    `seen` guards against a parent cycle, which the fold does not reject."""
+    kids = {}
+    for it in items.values():
+        if it.get("parent"):
+            kids.setdefault(it["parent"], []).append(it)
+    out, seen, stack = [], {root}, [root]
+    while stack:
+        for it in kids.get(stack.pop(), []):
+            if it["id"] in seen:
+                continue
+            seen.add(it["id"])
+            stack.append(it["id"])
+            if it.get("status") in OPEN_STATUSES:
+                out.append(it)
+    return sorted(out, key=lambda i: i["id"])
 
 
 def cmd_close(a):
-    item = _resolve(a.item)
+    r = fold(PATHS)
+    item = _resolve(a.item, r)
+    # Closing a parent over open children makes the tree read as finished
+    # while work is still outstanding -- the next session or a handoff never
+    # sees it. Cancelled is guarded too: a dropped epic usually means its
+    # children should be closed or re-parented first, deliberately.
+    if a.from_tracker and not (a.force and _tracker_closed(item)):
+        sys.exit("worklog: --from-tracker is for `worklog sync`, and sync has "
+                 f"not seen the ticket of {item['id']} closed in the tracker")
+    if not a.force:
+        kids = open_descendants(r.items, item["id"])
+        if kids:
+            lines = "\n".join(
+                f"  {k['id']}  [{k.get('status')}]  {k.get('title', '')}"
+                for k in kids)
+            if a.status == "done":
+                # A finished subtask that is not ready is in the way too.
+                import readiness
+                still = readiness.open_problems(r.items, item["id"])
+                late = [p for p in readiness.close_problems(
+                    r.items, item["id"], bool(_sponsors())) if p not in still]
+                if late:
+                    lines += "\nFinished, but not ready:\n" + "\n".join(
+                        "  " + p for p in late)
+            sys.exit(
+                f"worklog: {item['id']} has {len(kids)} open "
+                f"child item{'s' if len(kids) != 1 else ''}:\n{lines}\n"
+                "Close or cancel them first, or pass --force to close the "
+                "parent anyway.")
     ev = base(item["id"], "close", a.actor)
     ev["set"] = {"status": a.status}
+    if a.status == "done":
+        ev["set"].update(_close_checks(a, r.items, item, ev["ts"]))
+    elif a.approve:
+        sys.exit("worklog: --approve is for closing a parent as done")
+    elif a.force:
+        import readiness
+        over = readiness.open_problems(r.items, item["id"])
+        if over:
+            ev["set"]["close_forced"] = _forced(a, ev["ts"], over)
     if a.resolution:
         ev["set"]["resolution"] = a.resolution
-    append(ev)
+    append(_audited(r.items, item, ev))
+
+
+def _audited(items, item, ev):
+    """O-004: the event with the result `worklog audit` reads, when it closes
+    the item as done. Two writers do not judge a close here. `combine` copies
+    events that a worker's worklog already judged. `ingest` must write the
+    same line on every machine, so the fold marks its close unrecorded; sync
+    closes a ticket with `close` and never ingests a done status."""
+    import close_audit
+    return close_audit.record_result(items, item, ev)
+
+
+def _sponsors():
+    import checkpoint
+    return checkpoint.load_sponsors(os.path.join(".work", "config.yml"))
+
+
+def _forced(a, at, over, **seen):
+    """The record of a forced close: who, when, and what it passed over.
+    `seen` is the digest of the subtasks and the rules it was made under."""
+    import readiness
+    # Outside the budget: neither a long list nor a long resolution may drop
+    # the fact that no sponsor approved.
+    first = [p for p in over if p == readiness.NO_APPROVAL]
+    rows, more = readiness.fitting(over[len(first):], a.resolution)
+    rec = dict(seen, by=a.actor, at=at, over=first + rows)
+    if more:
+        rec["more"] = more
+    return rec
+
+
+def _tracker_close(a, at, problems, seen):
+    """What to record when the tracker already closed this parent: it is
+    applied whatever stands against it, and says so."""
+    import readiness
+    over = ([readiness.NO_APPROVAL] if seen["strict"] else []) + problems
+    if not over:
+        return {}
+    return {"close_forced": dict(_forced(a, at, over, **seen),
+                                 by="the tracker", via=a.actor)}
+
+
+def _tracker_closed(item):
+    """True when the sync that runs this command saw the ticket closed.
+
+    Sync writes its process id and the items to its state file, and only a
+    process that this sync started is believed. The flag alone proves
+    nothing, and neither does a record that a killed sync left behind."""
+    try:
+        with open(os.path.join(".work", "sync-state.json"),
+                  encoding="utf-8") as fh:
+            seen = json.load(fh).get("closed_in_tracker") or {}
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(seen, dict) and seen.get("pid") == os.getppid() \
+        and item["id"] in (seen.get("items") or [])
+
+
+def _needs_close(items, item, value):
+    """Why only `worklog close` may set this item done, or an empty string:
+    it is a parent, or its acceptance criteria lack current evidence."""
+    import readiness
+    if value != "done" or item.get("status") == "done":
+        return ""
+    if readiness.subtasks(items, item["id"]):
+        return "is a parent, and only `worklog close` sets a parent done"
+    if item.get("acceptance_criteria") and readiness.task_problems(
+            item, bool(_sponsors())):
+        return ("has acceptance criteria without current evidence, and only "
+                "`worklog close` sets it done")
+    return ""
+
+
+def _refuse_side_close(items, item, field, value):
+    """A resolved `status` conflict must not close an item around the
+    checks and the approval `worklog close` asks for."""
+    why = _needs_close(items, item, value) if field == "status" else ""
+    if why:
+        sys.exit(f"worklog: {item['id']} {why}. To settle a status conflict, "
+                 "choose an open status first")
+
+
+def _task_close(a, item, at):
+    """Q-005. The force to record on the close of an item that is not a
+    parent, or exit with why it is refused. Only an item with acceptance
+    criteria needs evidence, and only a sponsor forces past a problem where
+    sponsors are configured."""
+    import checkpoint
+    import readiness
+    sponsors = _sponsors()
+    problems = readiness.task_problems(item, bool(sponsors))
+    if not problems:
+        return {}
+    if a.from_tracker:
+        return {"close_forced": dict(_forced(a, at, problems),
+                                     by="the tracker", via=a.actor)}
+    lines = "\n".join("  " + p for p in problems)
+    if a.force and (not sponsors or checkpoint.is_sponsor(a.actor, sponsors)):
+        return {"close_forced": _forced(a, at, problems)}
+    if a.force:
+        sys.exit("worklog: only the sponsor may force a close without current "
+                 f"evidence (sponsors: {', '.join(sponsors)})\n{lines}")
+    sys.exit(f"worklog: {item['id']} has acceptance criteria and cannot close "
+             f"yet:\n{lines}\nRecord a checkpoint with a check that passed on "
+             "the current revision (`worklog checkpoint --help`), or pass "
+             "--force" + (" as the sponsor." if sponsors else "."))
+
+
+def _close_checks(a, items, parent, at):
+    """HH-S-028 (FR-028, C-001). The approval or the force to record on a
+    parent's close, or exit with why it is refused. An item with no subtasks
+    goes to _task_close; the rest is about a parent.
+
+    With `handoff.sponsors` configured, every finished subtask needs a
+    current verdict and current evidence, and the sponsor closes the parent
+    with --approve. --approve is explicit because the actor defaults to
+    $USER: an agent on the sponsor's machine must not approve by default.
+    --force past a problem is the sponsor's too, and is recorded. A close
+    that the tracker already made (--from-tracker) is recorded as that.
+
+    For a parent with subtasks, "in the way" being any close problem:
+
+    | flags             | who       | in the way    | nothing in the way  |
+    |-------------------|-----------|---------------|---------------------|
+    | none              | anyone    | refused       | refused; asks for   |
+    |                   |           |               | --approve           |
+    | --approve         | sponsor   | refused       | close_approval      |
+    | --force           | sponsor   | close_forced, | refused; asks for   |
+    |                   |           | no approval   | --approve           |
+    | --force --approve | sponsor   | close_forced  | close_approval      |
+    | --force           | others    | refused       | refused             |
+    | --approve         | others    | refused       | refused             |
+    | --from-tracker    | the sync  | close_forced, | close_forced,       |
+    |                   |           | no approval   | no approval         |
+
+    With no sponsors configured, --approve is always refused, anyone may
+    --force, a forced close records only the problems, and a parent with
+    nothing in the way closes with no record."""
+    import checkpoint
+    import readiness
+    if not readiness.subtasks(items, parent["id"]):
+        if a.approve:
+            sys.exit(f"worklog: {parent['id']} has no subtasks; --approve is "
+                     "for closing a parent")
+        return _task_close(a, parent, at)
+    sponsors = _sponsors()
+    named = ", ".join(sponsors)
+    is_sponsor = checkpoint.is_sponsor(a.actor, sponsors)
+    if a.approve and not is_sponsor:
+        sys.exit("worklog: only the sponsor approves closing a parent, and "
+                 f"{a.actor} is not in handoff.sponsors in .work/config.yml "
+                 f"(sponsors: {named or 'none'})")
+    problems = readiness.close_problems(items, parent["id"], bool(sponsors))
+    seen = {"strict": bool(sponsors), "digest": readiness.subtask_digest(
+        items, parent["id"], bool(sponsors))}
+    lines = "\n".join("  " + p for p in problems)
+    if a.from_tracker:
+        return _tracker_close(a, at, problems, seen)
+    approves_ready = a.approve and not problems  # --force adds nothing then
+    may_force = is_sponsor or not sponsors
+    if a.force and not approves_ready:
+        if not may_force:
+            sys.exit("worklog: only the sponsor may force a parent closed "
+                     f"(sponsors: {named})" + ("\n" + lines if lines else ""))
+        if not problems and sponsors:
+            sys.exit(f"worklog: {parent['id']} is ready, so there is nothing to "
+                     "force; approve it with --approve")
+        over = ([readiness.NO_APPROVAL] if sponsors and not a.approve
+                else []) + problems
+        if not over:
+            return {}
+        return {"close_forced": _forced(a, at, over, **seen)}
+    if problems:
+        sys.exit(f"worklog: {parent['id']} cannot close yet:\n{lines}\n"
+                 f"See `worklog readiness {parent['id']}`. Record a verdict "
+                 "and evidence for the current revision, or pass --force"
+                 + (" as the sponsor." if sponsors else "."))
+    if not sponsors:
+        return {}
+    if not a.approve:
+        sys.exit(f"worklog: {parent['id']} is ready and waits for the "
+                 f"sponsor's approval ({named}). The sponsor runs: "
+                 f"worklog --actor {sponsors[0]} close {parent['id']} --approve")
+    rows, more = readiness.fitting(
+        readiness.approved_subtasks(items, parent["id"]), a.resolution)
+    approval = dict(seen, by=a.actor, at=at, subtasks=rows)
+    if more:
+        approval["more"] = more
+    return {"close_approval": approval}
 
 
 def cmd_reopen(a):
@@ -294,7 +627,7 @@ def cmd_reopen(a):
 def cmd_link(a):
     # Same phantom-item hazard as close/update: a link event under a prefix
     # mints an orphan carrying a real external key, which sync then pushes.
-    r = fold([LOG, ".work/done.jsonl"])
+    r = fold(PATHS)
     cur = _resolve(a.item, r)
     # One remote ticket, one local owner (github#226). Status-blind on purpose:
     # a CLOSED owner is among the most dangerous, because sync pushes a full
@@ -380,8 +713,11 @@ def cmd_ingest(a):
     is the REMOTE clock, so two devs polling the same change append
     byte-identical lines and the fold dedupes them to one."""
     _require_item(a.item)
+    # US-041: the actor is the tracker account that made the edit, as the
+    # adapter reports it, and the system only when the adapter cannot say.
+    actor = (a.edited_by or "").strip() or a.system
     ev = {"ev": ulid.deterministic(a.system, a.key, a.rev, a.rev_ts_ms),
-          "ts": _rfc3339(a.rev_ts_ms), "actor": a.system, "item": a.item,
+          "ts": _rfc3339(a.rev_ts_ms), "actor": actor, "item": a.item,
           "op": "update",
           "src": {"system": a.system, "key": a.key, "rev": a.rev}}
     sets = {}
@@ -401,6 +737,30 @@ def cmd_ingest(a):
         if field == "kind" and value not in KINDS:
             sys.exit(f"worklog: bad kind {value!r}")
         sets[field] = value
+    if sets.get("status") == "done":
+        # Sync closes a ticket the tracker closed before it ingests anything.
+        # An item still open here means that close failed and was reported,
+        # and a canceled one is closed already. Where `close` has checks to
+        # make, neither becomes done here, and neither stops the pull.
+        items = fold(PATHS).items
+        mine = items.get(a.item) or {}
+        why = _needs_close(items, mine, sets["status"]) if mine else ""
+        if mine.get("status") == "done":
+            why = "is done already"     # a second close would have no result
+        elif not why and not a.allow_done:
+            why = ("is not done, and `worklog ingest` records no close "
+                   "result. Use `worklog close`, or --allow-done to write it "
+                   "anyway")
+        if why:
+            del sets["status"]
+            print(f"worklog: {a.item} {why}; it stays {mine.get('status')}",
+                  file=sys.stderr)
+            if not (sets or a.add_label or a.del_label):
+                return
+        else:
+            print(f"worklog: {a.item} is done with no close result, which "
+                  "stops `worklog audit`. Use `worklog close`",
+                  file=sys.stderr)
     if sets:
         ev["set"] = sets
     if a.add_label:
@@ -417,10 +777,12 @@ def _check_conflictable_field(field):
     """#240: `id` is identity, not data, and `external` is a structured link
     (system/key/url/rev), not a string -- writing either through conflict/
     resolve corrupts the next sync. Reuse INGEST_FIELDS: it is already the
-    set of fields a remote is allowed to disagree about."""
-    if field not in INGEST_FIELDS:
+    set of fields a remote is allowed to disagree about. resume_here is the
+    delimited section, which is not an ingest field of its own."""
+    allowed = INGEST_FIELDS + ("resume_here",)
+    if field not in allowed:
         sys.exit(f"worklog: field {field!r} cannot be used with conflict/resolve "
-                 f"(allowed: {', '.join(INGEST_FIELDS)})")
+                 f"(allowed: {', '.join(allowed)})")
 
 
 def cmd_conflict(a):
@@ -431,56 +793,635 @@ def cmd_conflict(a):
     ev = base(a.item, "conflict", "sync")
     ev["set"] = {"field": a.field, "local": a.local, "remote": a.remote,
                  "remote_rev": a.remote_rev}
+    if a.local_by:
+        ev["set"]["local_author"] = a.local_by
+    if a.local_at:
+        ev["set"]["local_time"] = a.local_at
+    if a.remote_by:
+        ev["set"]["remote_author"] = a.remote_by
+    if a.remote_at:
+        ev["set"]["remote_time"] = a.remote_at
+    if getattr(a, "remote_verified", False):
+        ev["set"]["remote_verified"] = True
     append(ev)
+
+
+def _next_from_block(block, previous, author):
+    """The next object named by the chosen Resume here block.
+
+    A blocker with no link is the same refusal checkpoint.build uses, and
+    the caller has not appended anything yet. A block with no Next line
+    has no standing action.
+    """
+    import checkpoint
+    text = checkpoint.next_line(block)
+    nxt = dict(previous) if isinstance(previous, dict) else {}
+    if text.startswith("BLOCKED"):
+        body = text[len("BLOCKED"):].strip()
+        found = re.match(r"^(.*?)\s+\((https?://[^)]+)\)\s*$", body)
+        if not found or not found.group(1).strip():
+            sys.exit("link the authoritative record")
+        who = (author or "").strip()
+        if not who:
+            sys.exit("name who can clear it")
+        nxt["type"] = "blocker"
+        nxt["text"] = found.group(1).strip()
+        nxt["link"] = found.group(2).strip()
+        nxt["cleared_by"] = who
+        return nxt
+    nxt["type"] = "action"
+    nxt["text"] = text
+    nxt["link"] = ""
+    nxt["cleared_by"] = ""
+    return nxt
+
+
+def _remember_resume_choice(item_id, standing_block, actor, reason, refused):
+    """Store the standing block's hash and the choice the next sync reports.
+
+    Clearing last_pushed_hash makes that sync write the standing block.
+    The resolve command itself does not push.
+    """
+    import checkpoint
+    path = os.path.join(".work", "sync-state.json")
+    state = {"items": {}}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            state = json.load(fh)
+    if not isinstance(state, dict):
+        state = {"items": {}}
+    slot = state.setdefault("items", {}).setdefault(item_id, {})
+    if not isinstance(slot, dict):
+        slot = {}
+        state["items"][item_id] = slot
+    slot["resume_here_hash"] = checkpoint.block_hash(standing_block or "")
+    slot["resume_here_choice"] = {
+        "by": actor,
+        "reason": reason,
+        "refused": refused or "",
+    }
+    slot.pop("last_pushed_hash", None)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
+def _resolve_resume_here(a, item, conflict):
+    """HH-T-026-1. The chosen text becomes the next action. The other text
+    stays as a note, with who wrote it.
+
+    A missing reason writes nothing. The remote block is the sponsor's text
+    only when its tracker-verified editor is one of `handoff.sponsors` in
+    .work/config.yml (#181). Choosing the worker's own text while that
+    sponsor text is present is refused, and the sponsor's text stands with
+    the worker's as the note. Any other editor's text (a name marked
+    unverified, the bare tracker, or a person who is not a sponsor) is a
+    conflict the worker may resolve either way. An empty remote block is
+    not a sponsor text.
+    """
+    import copy
+    import checkpoint
+    reason = (getattr(a, "reason", None) or "").strip()
+    if not reason:
+        sys.exit("give a reason\n"
+                 "The conflict is still open. Both texts remain.\n"
+                 "keep the other text as a note")
+    holder = _claim_holder(item)
+    if holder and a.actor != holder:
+        sys.exit("claim held by %s" % holder)
+    remote = conflict.get("remote") or ""
+    local = conflict.get("local") or ""
+    take = a.take
+    refused = ""
+    remote_by = (conflict.get("remote_author") or "").strip()
+    sponsors = checkpoint.load_sponsors(os.path.join(".work", "config.yml"))
+    # Council F3: the editor counts only when the tracker reported it
+    # (remote_verified). A conflict recorded before that flag existed, or
+    # one whose author came from the block's own who line, is unverified.
+    sponsor_text = (bool(remote.strip())
+                    and conflict.get("remote_verified") is True
+                    and checkpoint.is_sponsor(remote_by, sponsors))
+    if take == "local" and sponsor_text:
+        take = "remote"
+        refused = "%s (%s is a configured sponsor)" % (
+            checkpoint.SPONSOR_STANDS, remote_by)
+    elif take == "local" and remote.strip():
+        print(checkpoint.not_sponsor_words(remote_by, sponsors))
+    if take == "remote":
+        chosen = remote
+        other = local
+        other_by = conflict.get("local_author") or ""
+        side_author = conflict.get("remote_author") or ""
+    else:
+        chosen = local
+        other = remote
+        other_by = conflict.get("remote_author") or ""
+        side_author = conflict.get("local_author") or ""
+    latest = checkpoint.latest(item) if isinstance(item, dict) else None
+    previous = (latest or {}).get("next") if isinstance(latest, dict) else {}
+    nxt = _next_from_block(chosen, previous, side_author)
+    standing = checkpoint.next_line(chosen)
+    notes = list(item.get("resume_here_notes") or [])
+    notes.append({"text": other, "by": other_by})
+    resolution = {
+        "by": a.actor,
+        "why": reason,
+        "standing": take,
+        "text": standing,
+    }
+    if refused:
+        resolution["refused"] = refused
+    # Three writes, ordered so a failure between them can be retried (#178).
+    # The update closes the conflict, so it goes last: until it lands the
+    # conflict stays open and the same resolve can run again. A retry finds
+    # its own checkpoint as the latest record and does not append it twice.
+    # The sync-state write replaces the file, so repeating it is harmless.
+    record = copy.deepcopy(latest) if isinstance(latest, dict) else {}
+    record["next"] = nxt
+    if record != latest:
+        cev = base(item["id"], "checkpoint", a.actor)
+        cev["set"] = record
+        append(cev)
+    _remember_resume_choice(item["id"], chosen, a.actor, reason, refused)
+    ev = base(item["id"], "update", a.actor)
+    ev["set"] = {
+        "resume_here": chosen,
+        "resume_here_notes": notes,
+        "resume_here_resolution": resolution,
+    }
+    append(ev)
+    print("Resume here resolved by %s: %s." % (a.actor, reason))
+    if standing:
+        print("%s stands." % standing)
+    print("The other text is kept as a note.")
+    if refused:
+        print(refused)
 
 
 def cmd_resolve(a):
     """Resolve the last open conflict on a field with a normal update event.
-    The update outsorts the conflict, so the fold clears it (section 10.6)."""
+    The update outsorts the conflict, so the fold clears it (section 10.6).
+
+    Resume here (HH-S-026) also keeps the other text as a note and refuses
+    a resolution that has no reason.
+    """
+    r = fold(PATHS)
+    item = _resolve(a.item, r)
+    combine = [c for c in item.get("_conflicts", [])
+               if c.get("field") == a.field and c.get("kind") == "combine"]
+    # A chosen value and a sponsor's override of one, both by --value.
+    _refuse_side_close(r.items, item, a.field, a.value)
+    if combine:
+        _resolve_combine(a, item, combine[-1], r)
+        return
+    if a.field.startswith("late:"):
+        _resolve_late(a, item)
+        return
+    if not a.take and _override_resolved(a, item, r):
+        return
     _check_conflictable_field(a.field)
-    item = _resolve(a.item)
     open_c = [c for c in item.get("_conflicts", []) if c.get("field") == a.field]
     if not open_c:
         sys.exit(f"worklog: no open conflict on {a.field} for {a.item}")
+    if not a.take:
+        sys.exit("worklog: --take local|remote is required for a sync conflict")
+    if a.field == "resume_here":
+        _resolve_resume_here(a, item, open_c[-1])
+        return
     old = item.get(a.field)
     new = old if a.take == "local" else open_c[-1].get("remote")
+    _refuse_side_close(r.items, item, a.field, new)
     ev = base(item["id"], "update", a.actor)
     ev["set"] = {a.field: new}
-    append(ev)
+    append(_audited(r.items, item, ev))
     print(f"{a.field}: {old} -> {new} (took {a.take})")
 
 
-PUBLISHED = ".work/published.json"
+def _resolve_combine(a, item, conflict, r, replaced=None):
+    """HH-S-016: the coordinator chooses the value and says why.
+
+    The write `resolves` the field, which is the only thing that closes a
+    combine conflict (HH-001). The value need not be one of the offered
+    values: the coordinator may combine them. Once resolved, the conflict is
+    closed: a later change of the field is an ordinary update."""
+    reason = (a.reason or "").strip()
+    if not reason:
+        sys.exit("give a reason")
+    if a.value is None:
+        offered = "; ".join(repr(v) for v in _distinct_values(conflict))
+        sys.exit(f"worklog: choose a value with --value (offered: {offered})")
+    import checkpoint
+    if checkpoint.SECRET.search(reason):
+        sys.exit("remove the secret")
+    if a.field in ("kind", "milestone"):  # the same rules as update
+        check_taxonomy(item.get("level"), a.value if a.field == "kind" else None,
+                       a.value if a.field == "milestone" else None)
+    ev = base(item["id"], "update", a.actor)
+    ev["set"] = {a.field: a.value}
+    ev["resolves"] = {a.field: reason}
+    if replaced:
+        ev["overrides"] = {a.field: replaced}
+    _record_base(ev, r)
+    append(_audited(r.items, item, ev))
+    print(f"{a.field}: {a.value!r}, chosen by {a.actor}: {reason}")
+    if replaced:
+        print(f"This overrides {replaced.get('value')!r}, chosen by "
+              f"{replaced.get('by') or 'unknown'}: {replaced.get('reason')}")
+        if "current" in replaced:
+            print(f"It replaces {replaced['current']!r}, which a later update "
+                  "had set.")
 
 
-def _register_published(key, file, title):
-    """Register a file in the wiki publish set. published.json is a plain JSON
-    map (spec 9.2), not an event log, so direct load/dump is allowed here."""
-    published = {}
-    if os.path.exists(PUBLISHED):
-        with open(PUBLISHED, encoding="utf-8") as fh:
-            published = json.load(fh)
-    # Preserve url/rev/source_hash on re-register: wiping them would make the
-    # next publish create a duplicate page (spec 9.2).
-    entry = published.setdefault(key, {"url": None, "rev": None,
-                                       "source_hash": None})
-    entry["source"] = file
-    entry["title"] = title
-    os.makedirs(os.path.dirname(PUBLISHED), exist_ok=True)
-    with open(PUBLISHED, "w", encoding="utf-8") as fh:
-        json.dump(published, fh, indent=2, sort_keys=True)
-        fh.write("\n")
+def _override_resolved(a, item, r):
+    """#69: the sponsor overrides a choice already made in a combine conflict.
+
+    True when it wrote the override. False when this field has no such
+    choice, or a sync conflict is open on it, so the caller goes on. The new
+    resolution names the choice it replaces: value, who, when, and why."""
+    if any(c.get("field") == a.field for c in item.get("_conflicts", [])):
+        return False
+    made = [c for c in item.get("conflict_resolutions") or []
+            if c.get("field") == a.field]
+    if not made:
+        return False
+    import checkpoint
+    old = made[-1]
+    # An ordinary update may have changed the field since the choice.
+    now = item.get(a.field)
+    since = "" if now == old.get("value") else (
+        f"\nThe field was updated after that choice and now holds {now!r}.")
+    sponsors = checkpoint.load_sponsors(os.path.join(".work", "config.yml"))
+    if not checkpoint.is_sponsor(a.actor, sponsors):
+        sys.exit(f"worklog: the conflict on {a.field} is resolved: "
+                 f"{old.get('value')!r}, chosen by {old.get('by') or 'unknown'}: "
+                 f"{old.get('reason')}{since}\n"
+                 f"Only the sponsor may override that choice, and {a.actor} is "
+                 "not in handoff.sponsors in .work/config.yml.")
+    if a.field == "status" and item.get("status") in CLOSED_STATUSES:
+        sys.exit(f"worklog: {item['id']} is closed; use `worklog reopen`")
+    replaced = {k: v for k, v in old.items() if k not in ("field", "overrides")}
+    if since:
+        replaced["current"] = now
+    _resolve_combine(a, item, old, r, replaced)
+    return True
+
+
+def _resolve_late(a, item):
+    """HH-S-017: decide a change that reached the item after it closed.
+
+    --apply writes the held change onto the item with this decision; without
+    it the change stays out. Either way the reason is required and the
+    decision is kept under `conflict_resolutions` with the change and its
+    author. A held status change, or a held checkpoint, cannot be applied to
+    a closed item: reopen it and record the work again instead."""
+    held = [c for c in item.get("_conflicts", []) if c.get("field") == a.field]
+    if not held:
+        sys.exit(f"worklog: no held change {a.field} on {item['id']}")
+    c = held[-1]
+    reason = (a.reason or "").strip()
+    if not reason:
+        sys.exit("give a reason")
+    import checkpoint
+    if checkpoint.SECRET.search(reason):
+        sys.exit("remove the secret")
+    change = c.get("change") or {}
+    ev = base(item["id"], "update", a.actor)
+    if a.apply:
+        if c.get("op") == "checkpoint" or "status" in (change.get("set") or {}):
+            sys.exit("worklog: a held status change or checkpoint cannot be "
+                     "applied to a closed item; reopen it first")
+        for k in ("set", "add", "del"):
+            if change.get(k):
+                ev[k] = change[k]
+    ev["decides"] = {c["ev"]: {"applied": bool(a.apply), "reason": reason}}
+    append(ev)
+    print(f"{item['id']} {a.field}: {'applied' if a.apply else 'not applied'}, "
+          f"by {a.actor}: {reason}")
+
+
+def late_words(iid, c):
+    """A held late change as plain text, top to bottom (NFR-008)."""
+    change = c.get("change") or {}
+    parts = [f"{f}={v!r}" for f, v in (change.get("set") or {}).items()]
+    parts += [f"+{f}={v!r}" for f, v in (change.get("add") or {}).items()]
+    parts += [f"-{f}={v!r}" for f, v in (change.get("del") or {}).items()]
+    what = ", ".join(parts) or (c.get("op") or "a change")
+    return (f"{iid} is closed: a late change is held for a decision, not "
+            f"applied: {what}, by {c.get('by') or 'unknown'} at "
+            f"{c.get('at') or 'an unknown time'}.\n"
+            f"  Decide: worklog resolve {iid} --field {c.get('field')} "
+            f"--reason REASON [--apply]")
+
+
+def _distinct_values(conflict):
+    seen = []
+    for e in conflict.get("values") or []:
+        if e.get("value") not in seen:
+            seen.append(e.get("value"))
+    return seen
+
+
+def combine_conflict_words(iid, c):
+    """One combine conflict as plain text, top to bottom (NFR-008)."""
+    lines = [f"{iid} {c.get('field')}: conflict, no value applied; "
+             f"it stays {c.get('base')!r} until someone chooses."]
+    for v in _distinct_values(c):
+        who = [f"{e.get('by') or 'unknown'} at {e.get('at') or 'an unknown time'}"
+               for e in c.get("values") or [] if e.get("value") == v]
+        lines.append(f"  {v!r}, by " + " and ".join(who))
+    lines.append(f"  Choose: worklog resolve {iid} --field {c.get('field')} "
+                 f"--value VALUE --reason REASON")
+    return "\n".join(lines)
+
+
+def _read_worker(path):
+    """A worker's events, or None when the file cannot be read.
+
+    A corrupt line in a readable file is skipped, as the fold does. A file
+    that is missing, unreadable, empty, or has no line that parses is a
+    worker whose changes are missing (FR-014)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    events, lines = [], [l for l in text.splitlines() if l.strip()]
+    for line in lines:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(ev, dict) and ev.get("op")
+                and all(isinstance(ev.get(k), str) and ev.get(k) for k in ("ev", "item"))):
+            events.append(ev)
+    if not events:  # a worker clone always holds its create events
+        return None
+    return events
+
+
+def _evs_in_history():
+    """Every event id the logs have ever held in this repo's git history.
+
+    None in a shallow clone: its history is cut, so an id missing from it
+    proves nothing. A compaction always folds committed events (it refuses
+    logs with uncommitted changes), so a full history holds every folded id."""
+    import subprocess
+    try:
+        shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"],
+                                 capture_output=True, text=True)
+    except OSError:
+        return set()
+    if shallow.stdout.strip() == "true":
+        return None
+    try:
+        p = subprocess.run(["git", "log", "--format=", "-p", "--", *PATHS],
+                           capture_output=True, text=True)
+    except OSError:
+        return set()
+    if p.returncode != 0:
+        return set()
+    return set(re.findall(r'"ev":\s*"([0-9A-HJKMNP-TV-Z]{26})"', p.stdout))
+
+
+def _report_closes(items, added):
+    """HH-S-028: a worker's close was checked against the worker's own log.
+    Name each item it closed that is not ready in this one."""
+    import checkpoint
+    import readiness
+    sponsors = _sponsors()
+    for iid in sorted({ev["item"] for _n, ev in added
+                       if (ev.get("set") or {}).get("status") == "done"}):
+        item = items.get(iid) or {}
+        parent = bool(item) and bool(readiness.subtasks(items, iid))
+        over = readiness.passed_over(items, item, sponsors) if item else []
+        if item and not parent and not over:
+            # A force settles it, but only a sponsor's where they are named.
+            forced = item.get("close_forced") or {}
+            if not forced or (sponsors and not checkpoint.is_sponsor(
+                    forced.get("by"), sponsors)):
+                over = readiness.task_problems(item, bool(sponsors))
+        if over:
+            print(f"{iid} {'is a parent, ' if parent else 'was '}closed over:")
+            print("\n".join("  " + why for why in over))
+            print(f"  to undo: worklog reopen {iid}")
+
+
+def cmd_combine(a):
+    """HH-S-014, HH-S-015: bring workers' changes into this log.
+
+    Every worker is read before anything is written. One that cannot be
+    read stops the combine and is named. Otherwise each event this log
+    lacks is appended, and the report names every changed field with its
+    value, author and time, then every conflict the combine left open.
+    The fold orders events by id, so the order of the files never matters."""
+    workers = []
+    for arg in a.files:
+        name, sep, path = arg.partition("=")
+        if not sep:
+            name, path = arg, arg
+        workers.append((name, path))
+    read, missing = [], []
+    for name, path in workers:
+        evs = _read_worker(path)
+        if evs is None:
+            missing.append(name)
+        else:
+            read.append((name, evs))
+    if missing:
+        sys.exit("nothing combined: cannot read the changes of "
+                 + ", ".join(missing))
+    import checkpoint
+    for name, evs in read:
+        for e in evs:
+            res = e.get("resolves")
+            if res is not None and not (isinstance(res, dict) and all(
+                    str(v or "").strip() and not checkpoint.SECRET.search(str(v))
+                    for v in res.values())):
+                sys.exit(f"nothing combined: {name} has a resolution of {e['item']} "
+                         "with no reason or with a secret in it")
+            dec = e.get("decides")
+            if dec is not None and not (isinstance(dec, dict) and all(
+                    isinstance(d, dict) and str(d.get("reason") or "").strip()
+                    and not checkpoint.SECRET.search(str(d.get("reason")))
+                    for d in dec.values())):
+                sys.exit(f"nothing combined: {name} has a decision on {e['item']} "
+                         "with no reason or with a secret in it")
+    import compact
+    # A compacted event is gone from the log but still in its git history.
+    # Without this, a worker's copy of an event this log folded long ago
+    # would look late and be re-applied over newer state.
+    history = _evs_in_history()
+    if history is None:
+        sys.exit("nothing combined: this is a shallow clone, so its git history "
+                 "cannot tell a late change from one already compacted; "
+                 "run `git fetch --unshallow` first")
+    have, covered = set(history), {}
+    for p in PATHS:
+        for ev in _read_worker(p) or []:
+            have.add(ev["ev"])
+            for k in ("rescued_from",):
+                if ev.get(k):
+                    have.add(ev[k])
+            if ev.get("op") == "snapshot" and ev.get("through") \
+                    and ev["through"] > covered.get(ev["item"], ""):
+                covered[ev["item"]] = ev["through"]
+    before = fold(PATHS)
+    before_c = {(iid, c.get("field")) for iid, c in before.conflicts()
+                if c.get("kind") in ("combine", "late")}
+    status = {iid: i.get("status") for iid, i in before.items.items()}
+    # The write that set each item's status: its close, or the snapshot.
+    closed_at = {iid: before.head(iid, "status") or "" for iid in before.items}
+    incoming = []
+    for name, evs in read:
+        new = [e for e in evs if e["ev"] not in have]
+        for e in new:
+            have.add(e["ev"])
+        incoming += [(e["ev"], name, e) for e in new]
+        print(f"{name}: {len(new)} new change(s)")
+    if not history and any(e["ev"] <= covered.get(e.get("item"), "")
+                           and e.get("op") not in ("snapshot", "compact")
+                           for _ev, _n, e in incoming):
+        sys.exit("nothing combined: a change sorts below this log's compaction "
+                 "and there is no git history of the log to tell a late change "
+                 "from one already compacted; combine in the repository")
+    # In time order across workers, so a close one worker made is seen by
+    # a later change another worker made.
+    added, late, moved = [], [], set()
+    start = int(time.time() * 1000)
+    for n, (_ev, name, ev) in enumerate(sorted(incoming, key=lambda x: x[0])):
+        iid, op = ev.get("item"), ev.get("op")
+        if op in compact.HELD_OPS and status.get(iid) in CLOSED_STATUSES \
+                and not ev.get("decides") \
+                and (ev["ev"] <= covered.get(iid, "") or ev["ev"] < closed_at.get(iid, "")):
+            # HH-S-017, #117: a change made before the item closed, archived
+            # or not, does not land silently. It waits as a decision. A change
+            # made after the close races it and stays last-writer-wins; a
+            # decision made on a worker is already one.
+            append(compact.late_decision(ev))
+            continue
+        if op not in ("snapshot", "compact") and (
+                iid in moved or ev["ev"] <= covered.get(iid, "")):
+            # Below this item's compaction the fold would drop it. Re-issue
+            # it above, with its author; every later event of the item moves
+            # too, or the re-stamp would reorder them (see merge_rescue).
+            ev = compact._reissue(ev, start + n)
+            moved.add(iid)
+            late.append(ev["ev"])
+        append(ev)
+        added.append((name, ev))
+        if op == "create" or op == "reopen":
+            status[iid] = "todo"
+        elif op == "close":
+            status[iid] = (ev.get("set") or {}).get("status") or "done"
+            closed_at[iid] = ev["ev"]
+    after = fold(PATHS)
+    opened = [(iid, c) for iid, c in after.conflicts()
+              if c.get("kind") in ("combine", "late")]
+    in_conflict = {(iid, c.get("field")) for iid, c in opened}
+    for name, ev in added:
+        if ev.get("op") not in ("update", "create", "close", "reopen"):
+            continue
+        for field, value in (ev.get("set") or {}).items():
+            note = (" (in conflict, not applied)" if (ev["item"], field) in in_conflict
+                    else " (a late change, applied)" if ev["ev"] in late else "")
+            print(f"{ev['item']} {field}: {value!r}, by {ev.get('actor') or name} "
+                  f"at {ev.get('ts') or 'an unknown time'}{note}")
+    _report_closes(after.items, added)
+    if opened:
+        print("")
+        for iid, c in opened:
+            print(combine_conflict_words(iid, c) if c.get("kind") == "combine"
+                  else late_words(iid, c))
+    new_c = {(iid, c.get("field")) for iid, c in opened} - before_c
+    if new_c:
+        sys.exit(1)
 
 
 def cmd_wiki_add(a):
     if not os.path.exists(a.file):
         sys.exit(f"worklog: {a.file} not found")
-    _register_published(a.key, a.file, a.title)
+    published.register(a.key, a.file, a.title, a.actor)
     print(a.key)
 
 
+def cmd_wiki_record(a):
+    """Record a successful wiki publish into the JSONL ledger.
+
+    The wiki-publish skill orchestrates the push; this is the only writer
+    of page identity (url/rev/hashes). Never hand-edit published.jsonl.
+    """
+    fields = {}
+    for name in ("source", "title", "url", "rev", "source_hash", "render_hash",
+                 "page_id", "doc_type", "truth_state", "canonical_key"):
+        val = getattr(a, name, None)
+        if val is not None:
+            fields[name] = val
+    if a.null_url:
+        fields["url"] = None
+    if not fields:
+        sys.exit("worklog: wiki-record needs at least one field")
+    published.record(a.key, fields, a.actor)
+    print(a.key)
+
+
+def cmd_wiki_get(a):
+    """Fold the published ledger. One key, or the whole dict as JSON."""
+    pages = published.load()
+    if a.key:
+        if a.key not in pages:
+            sys.exit(f"worklog: no published entry {a.key}")
+        print(json.dumps(pages[a.key], indent=2, sort_keys=True))
+        return
+    print(json.dumps(pages, indent=2, sort_keys=True))
+
+
+def cmd_wiki_plan(a):
+    """Frozen-guard + render-hash skip. JSON plan for wiki-publish."""
+    path = a.manifest
+    if not os.path.exists(path):
+        sys.exit(f"worklog: {path} not found; run worklog ia-render")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        sys.exit(f"worklog: cannot read {path}: {e}")
+    if not isinstance(manifest, dict):
+        sys.exit(f"worklog: {path} is not a JSON object")
+    try:
+        hand_written = wiki_flavor.hand_written_pages()
+    except wiki_flavor.ConfigError as e:
+        sys.exit("worklog: cannot tell which wiki pages are hand-written, so "
+                 "nothing is offered for publish. Fix wiki.hand_written in "
+                 f"{wiki_flavor.CONFIG}: {e}")
+    result = published.plan(manifest, published.load(), hand_written)
+    unknown = set(hand_written) - {
+        page["wiki_key"] for part in ("publish", "skip", "frozen_violations")
+        for page in result[part]}
+    if unknown:
+        print("worklog: wiki.hand_written in .work/config.yml names no page "
+              "of the manifest: " + ", ".join(sorted(unknown)), file=sys.stderr)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    n = len(result["frozen_violations"])
+    if n:
+        sys.exit(f"worklog: {n} frozen-doc source_hash drift(s); do not publish")
+
+
+def cmd_triggers(a):
+    """Print the action list for one event, or every event as a JSON object."""
+    try:
+        if a.event:
+            payload = {"event": a.event, "actions": triggers.resolve(a.event)}
+        else:
+            payload = triggers.resolve_all()
+    except KeyError:
+        sys.exit("worklog: unknown trigger event %r (want %s)"
+                 % (a.event, ", ".join(triggers.EVENTS)))
+    print(json.dumps(payload, indent=2, sort_keys=True))
+
+
 def cmd_list(a):
-    r = fold([LOG, ".work/done.jsonl"])
+    r = fold(PATHS)
     items = r.open_items() if not a.all else list(r.items.values())
     for i in sorted(items, key=lambda x: (x.get("priority", "P9"), x["id"])):
         # `or {}` not a .get default: unlink writes {} and a merge can leave a
@@ -493,12 +1434,288 @@ def cmd_list(a):
               file=sys.stderr)
 
 
+def _claim_holder(item):
+    """Who may record the next action. The latest checkpoint's claim wins;
+    otherwise the item's owner. Empty means nobody else holds it."""
+    history = item.get("checkpoint_history") or []
+    if history:
+        holder = ((history[-1].get("claim") or {}).get("holder") or "").strip()
+        if holder:
+            return holder
+    return (item.get("owner") or "").strip()
+
+
+def cmd_checkpoint(a):
+    """Validate and append one checkpoint. A refusal writes nothing."""
+    import time as _time
+    import checkpoint
+    folded = fold(PATHS)
+    item = _resolve(a.item, folded)
+    recorded_at = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+    # The reader of a claim is whoever is writing this checkpoint. A claim
+    # read on someone else's behalf is refused, so the match is not a
+    # second-hand report.
+    reader = (a.claim_reader or "").strip()
+    if reader and reader != a.actor:
+        sys.exit("the claim reader is you: %s" % a.actor)
+    try:
+        record = checkpoint.build(
+            a.next_action, a.blocker, a.url, a.sha,
+            a.baseline_revision, a.baseline_command, a.baseline_result,
+            a.baseline_detail, a.baseline_ran_at, a.blocker_link,
+            a.cleared_by, a.actor, recorded_at, _claim_holder(item),
+            evidence=(a.evidence_check, a.evidence_result,
+                      a.evidence_revision),
+            claim={
+                "holder": a.claim_holder,
+                "reader": a.claim_reader,
+                "match": a.claim_match,
+                "link": a.claim_link,
+                "as_of": a.claim_as_of,
+            },
+            gates=(a.gate_name, a.gate_link, a.gate_as_of,
+                   a.gate_state, a.gate_revision),
+            prerequisites=(a.prereq_id, a.prereq_state, a.prereq_link),
+            verdicts=(a.verdict_kind, a.verdict_by, a.verdict_result,
+                      a.verdict_revision),
+            factory={"spec": a.factory_spec, "revision": a.factory_revision,
+                     "stage": a.factory_stage, "imports": a.factory_import,
+                     "gates_applied": a.factory_gate})
+    except checkpoint.Refused as refused:
+        sys.exit(refused.args[0])
+    if "transcript" in record:
+        sys.exit("remove the secret")
+    # #149 (Rick, 2026-12-17): a next action that follows a not-permitted
+    # read is refused. A blocker, and so a red baseline recorded as one,
+    # stays recordable. --override-gate lets it through and is logged on
+    # the record, with who and why.
+    reason = (a.override_gate or "").strip()
+    if a.override_gate is not None and not reason:
+        sys.exit("give a reason for --override-gate")
+    if (record.get("next") or {}).get("type") == "action" \
+            and not checkpoint.gate_permits_write(item, folded.items):
+        if not reason:
+            sys.exit(checkpoint.GATE_REFUSAL)
+        if checkpoint.SECRET.search(reason):
+            sys.exit("remove the secret")
+        record["gate_override"] = {"by": a.actor, "at": recorded_at,
+                                   "reason": reason}
+        print("gate overridden: %s" % reason, file=sys.stderr)
+    ev = base(item["id"], "checkpoint", a.actor)
+    ev["set"] = record
+    append(ev)
+    print(item["id"])
+    if (record.get("next") or {}).get("type") == "blocker":
+        print(checkpoint.blocker_words(record["next"]))
+
+
+def cmd_keep_next(a):
+    """Keep a tracker correction of the next action on the latest checkpoint.
+
+    The new record copies the latest checkpoint and changes only next.text,
+    so the rendered Resume here block still matches the section the person
+    edited. This is not a new worker checkpoint: author and time stay.
+    """
+    import checkpoint
+    item = _resolve(a.item)
+    holder = _claim_holder(item)
+    if holder and a.actor != holder:
+        sys.exit("claim held by %s" % holder)
+    editor = (a.edited_by or "").strip()
+    if not editor:
+        sys.exit("name who edited the tracker text")
+    copied = checkpoint.adopt_next_action(
+        checkpoint.latest(item), a.text, edited_by=editor)
+    if not copied:
+        sys.exit("worklog: no next action to keep")
+    ev = base(item["id"], "checkpoint", a.actor)
+    ev["set"] = copied
+    append(ev)
+    print(item["id"])
+
+
 def cmd_show(a):
-    print(json.dumps(_resolve(a.item), indent=2))
+    import checkpoint
+    folded = fold(PATHS)
+    item = _resolve(a.item, folded)
+    try:
+        imports_now = checkpoint.parse_imports(getattr(a, "factory_import", None))
+    except checkpoint.Refused as refused:
+        sys.exit(refused.args[0])
+    sponsors = checkpoint.load_sponsors(os.path.join(".work", "config.yml"))
+    words, permitted = checkpoint.show_words(item, folded.items, imports_now,
+                                             sponsors)
+    item["checkpoint_words"] = words
+    print(json.dumps(item, indent=2))
+    # A hook or an agent loop can stop on this exit code instead of parsing
+    # the words. show never changes the log either way.
+    if getattr(a, "require_permitted", False) and not permitted:
+        sys.exit(2)
+
+
+def cmd_review(a):
+    """HH-S-019. The evidence and verdicts for the revision under review."""
+    import readiness
+    item = _resolve(a.item)
+    try:
+        print("\n".join(readiness.review_words(item, a.revision)))
+    except readiness.BadRevision as bad:
+        sys.exit("worklog: %s" % bad.args[0])
+
+
+def cmd_readiness(a):
+    """HH-S-020. Every subtask's facts before a parent's close."""
+    import readiness
+    r = fold(PATHS)
+    parent = _resolve(a.item, r)
+    print("\n".join(readiness.close_words(r.items, parent, _sponsors())))
+
+
+def cmd_audit(a):
+    """O-004. Whether each close cites evidence for the revision it covers."""
+    import close_audit
+
+    def bad(why):
+        print(f"worklog: {why}", file=sys.stderr)
+        sys.exit(close_audit.BAD_INPUT)
+    if a.first < 1:
+        bad("--first must be 1 or more")
+    for path in a.log or []:
+        if not os.path.isfile(path):
+            bad(f"no log at {path}")
+    try:
+        lines, code = close_audit.run_audit(a.log or PATHS, a.since, a.first)
+    except close_audit.BadDate as e:
+        bad(e.args[0])
+    print("\n".join(lines))
+    sys.exit(code)
+
+
+def cmd_smoke(a):
+    """Re-run the recorded smoke check at the baseline revision.
+
+    The checkpoint's baseline command is the check's name. The argv comes
+    from handoff.checks in .work/config.yml. show does not call this.
+    --record appends the observed result as the checkpoint's baseline.
+    """
+    import time as _time
+    import checkpoint
+    import smoke
+    item = _resolve(a.item)
+    rec = checkpoint.latest(item)
+    if not rec:
+        print("no checkpoint: ask the coordinator")
+        sys.exit(1)
+    baseline = rec.get("baseline") or {}
+    name = str(baseline.get("command") or "").strip()
+    revision = str(baseline.get("revision") or "").strip()
+    if not name or not revision:
+        print("a checkpoint needs a baseline revision and its smoke check")
+        sys.exit(1)
+    config = os.path.join(".work", "config.yml")
+    argv = smoke.load_checks(config).get(name)
+    if not argv:
+        print("unknown check: %s" % name)
+        sys.exit(1)
+    outcome = smoke.run_check(".", revision, name, argv,
+                              timeout=smoke.load_timeout(config, name))
+    print(outcome["text"])
+    if getattr(a, "record", False) and outcome["result"]:
+        # The check can run for minutes. Build on the checkpoint as it is
+        # now, so one written during the run is not replaced by an old copy.
+        now = checkpoint.latest(_resolve(item["id"])) or rec
+        nb = now.get("baseline") if isinstance(now.get("baseline"), dict) else {}
+        if (str(nb.get("command") or "").strip(),
+                str(nb.get("revision") or "").strip()) != (name, revision):
+            print("not recorded: the checkpoint's baseline changed during the run")
+            sys.exit(1)
+        ran_at = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime())
+        ev = base(item["id"], "checkpoint", a.actor)
+        ev["set"] = smoke.baseline_record(now, outcome, a.actor, ran_at)
+        append(ev)
+        print("Recorded baseline %s on %s" % (outcome["result"], item["id"]))
+    if outcome["code"]:
+        sys.exit(outcome["code"])
+
+
+def _events_since(rev):
+    """Events in .work/todo.jsonl that were not in it at `rev`.
+
+    A log that did not exist at `rev`, or a rev git cannot read, counts as
+    empty there, so every event in the file is new.
+    """
+    import subprocess
+    before = set()
+    try:
+        p = subprocess.run(["git", "show", "%s:%s" % (rev, LOG)],
+                           capture_output=True, text=True)
+        if p.returncode == 0:
+            for line in p.stdout.splitlines():
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("ev"):
+                    before.add(ev["ev"])
+    except OSError:
+        pass
+    new = []
+    try:
+        with open(LOG, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("ev") not in before:
+                    new.append(ev)
+    except OSError:
+        pass
+    return new
+
+
+def cmd_session_check(a):
+    """FR-032. At session end, name each in-progress ticket the session
+    changed and whether the session recorded a checkpoint on it.
+
+    The session's changes are the events added to .work/todo.jsonl since
+    the commit the session started from (--since, else the session
+    registry's base for --session, else HEAD). With --record, each ticket
+    without a checkpoint gets a mark the ticket shows until the next
+    checkpoint. Exits 1 when any ticket has no checkpoint.
+    """
+    import checkpoint
+    rev = a.since
+    if not rev and a.session:
+        try:
+            import session
+            rev = session.base(a.session)
+        except Exception:
+            rev = None
+    rev = rev or "HEAD"
+    folded = fold(PATHS)
+    with_cp, without = checkpoint.session_check(_events_since(rev),
+                                                folded.items)
+    for line in checkpoint.session_check_words(with_cp, without):
+        print(line)
+    if a.record and without:
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        for item in without:
+            mark = item.get(checkpoint.MARKER)
+            if isinstance(mark, dict) and mark.get("since") == rev:
+                continue
+            ev = base(item["id"], "update", a.actor)
+            ev["set"] = {checkpoint.MARKER: {"at": at, "by": a.actor,
+                                             "since": rev}}
+            append(ev)
+        print("The coordinator is told: each ticket above without a "
+              "checkpoint now shows 'no checkpoint from the last session'.")
+    if without:
+        sys.exit(1)
 
 
 def cmd_fold(a):
-    r = fold([LOG, ".work/done.jsonl"])
+    r = fold(PATHS)
     print(json.dumps(sorted(r.items.values(), key=lambda i: i["id"]), indent=2))
 
 
@@ -703,7 +1920,7 @@ def cmd_adr_new(a):
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(content)
     key = f"adr/{nid:04d}-{slug}"
-    _register_published(key, path, f"ADR-{nid:04d}-{slug}")
+    published.register(key, path, f"ADR-{nid:04d}-{slug}", a.actor)
     print(path)
 
 
@@ -805,7 +2022,7 @@ def cmd_ticket_body(a):
 def cmd_ia_ticket(a):
     import ia_graph, ia_render
     from fold import fold
-    items = fold((".work/todo.jsonl", ".work/done.jsonl")).items
+    items = fold(PATHS).items
     if a.item not in items:
         sys.exit(f"worklog: no item {a.item}")
     fwd, back = ia_graph.build_adjacency(ia_graph.build_graph(items=items))
@@ -1199,6 +2416,10 @@ def cmd_sync(a):
         argv.append("--push-only")
     if a.pull_only:
         argv.append("--pull-only")
+    if a.explain:
+        argv += ["--explain", a.explain]
+    if a.force:
+        argv.append("--force")
     argv += ["--retry-base-delay", str(a.retry_base_delay)]
     sys.exit(sync_dispatch.main(argv))
 
@@ -1237,7 +2458,7 @@ def cmd_dedupe(a):
     try:
         sys.exit(d.dedupe(collapse_agreed=a.collapse_agreed,
                           show_conflicts=a.show_conflicts,
-                          dry_run=not mutating))
+                          dry_run=not mutating, check=a.check))
     except sync_dispatch.ContractError as e:
         print("worklog dedupe: contract violation: %s" % e, file=sys.stderr)
         sys.exit(1)
@@ -1304,7 +2525,7 @@ written from a blank file.
   2. Adapt adapters/github/adapter to your tracker's CLI — this is the
      model's job: ask it to generate an adapter for ticketing.system,
      starting from the github example.
-  3. Validate it: bin/worklog adapter check adapters/<system>/adapter
+  3. Validate it: bin/wiki-ticket/worklog adapter check adapters/<system>/adapter
 Nothing activates until `adapter check` is green."""
 
 
@@ -1344,6 +2565,9 @@ def cmd_adapter(a):
         json.dump(state, fh, indent=2, sort_keys=True)
         fh.write("\n")
     print(f"adapter ok: {caps['system']} ({path})")
+    if not state.get("items"):
+        print("no push memory in this clone yet; the first sync relies on "
+              "the log and the marker probe (#412)")
     print(f"export WORKLOG_TICKET_ADAPTER={path}")
 
 
@@ -1395,6 +2619,44 @@ c = sub.add_parser("close"); c.set_defaults(fn=cmd_close)
 c.add_argument("item")
 c.add_argument("--status", default="done", choices=["done", "cancelled"])
 c.add_argument("--resolution")
+c.add_argument("--force", action="store_true",
+               help="close a parent past open children, stale or failing "
+                    "evidence, or a missing or rejecting verdict, or close "
+                    "an item with acceptance criteria past stale, failing or "
+                    "missing evidence; what it "
+                    "passed over is recorded, and open children stay open. "
+                    "Closing as done this way is the sponsor's when "
+                    ".work/config.yml names handoff.sponsors")
+c.add_argument("--approve", action="store_true",
+               help="the sponsor's approval of a parent's close; required "
+                    "when .work/config.yml names handoff.sponsors, and "
+                    "refused when it names none")
+c.add_argument("--from-tracker", dest="from_tracker", action="store_true",
+               help=argparse.SUPPRESS)  # sync: the ticket is already closed
+
+rw = sub.add_parser("review", help="the evidence and verdicts for the "
+                                   "revision under review")
+rw.set_defaults(fn=cmd_review)
+rw.add_argument("item")
+rw.add_argument("--revision", help="the revision the review request names, "
+                "in full or its first 7 or more characters; default: the "
+                "latest checkpoint's")
+
+rd = sub.add_parser("readiness", help="each subtask's state, verdict, and "
+                                      "evidence, before a parent's close")
+rd.set_defaults(fn=cmd_readiness)
+rd.add_argument("item")
+
+au = sub.add_parser("audit", help="whether each close cites evidence for "
+                                  "the revision it covers; read-only")
+au.set_defaults(fn=cmd_audit)
+au.add_argument("--since", help="count closes from this time on: YYYY-MM-DD "
+                                "or YYYY-MM-DDTHH:MM:SSZ (UTC)")
+au.add_argument("--first", type=int, default=20, metavar="N",
+                help="judge the closes of the first N tickets that have acceptance "
+                     "criteria or subtasks, or were forced (default 20)")
+au.add_argument("--log", action="append", metavar="PATH",
+                help="read this log instead of .work; repeat for several")
 
 ro = sub.add_parser("reopen"); ro.set_defaults(fn=cmd_reopen)
 ro.add_argument("item")
@@ -1423,6 +2685,11 @@ ig.add_argument("--rev-ts-ms", dest="rev_ts_ms", type=int, required=True)
 ig.add_argument("--set", action="append", metavar="FIELD=VALUE")
 ig.add_argument("--add-label", dest="add_label")
 ig.add_argument("--del-label", dest="del_label")
+ig.add_argument("--allow-done", action="store_true", dest="allow_done",
+                help="write status=done although it records no close result, "
+                     "which stops `worklog audit`")
+ig.add_argument("--edited-by", help="tracker account that made the edit "
+                                    "(recorded as the event's actor)")
 
 cf = sub.add_parser("conflict"); cf.set_defaults(fn=cmd_conflict)
 cf.add_argument("item")
@@ -1430,19 +2697,220 @@ cf.add_argument("--field", required=True)
 cf.add_argument("--local", required=True)
 cf.add_argument("--remote", required=True)
 cf.add_argument("--remote-rev", dest="remote_rev", required=True)
+cf.add_argument("--local-by", dest="local_by", default="")
+cf.add_argument("--local-at", dest="local_at", default="")
+cf.add_argument("--remote-by", dest="remote_by", default="")
+cf.add_argument("--remote-at", dest="remote_at", default="")
+cf.add_argument("--remote-verified", dest="remote_verified",
+                action="store_true",
+                help="the tracker reported --remote-by as the editor; only "
+                     "then can it be a sponsor's text in resolve")
 
 rv = sub.add_parser("resolve"); rv.set_defaults(fn=cmd_resolve)
 rv.add_argument("item")
 rv.add_argument("--field", required=True)
-rv.add_argument("--take", required=True, choices=["local", "remote"])
+rv.add_argument("--take", default=None, choices=["local", "remote"],
+                help="for a sync conflict: which side stands")
+rv.add_argument("--value", default=None,
+                help="for a combine conflict: the value chosen (HH-S-016)")
+rv.add_argument("--reason", default="",
+                help="why this value stands; required for resume_here and "
+                     "for a combine conflict")
+
+rv.add_argument("--apply", action="store_true",
+                help="for a held late change (--field late:EV): write it onto "
+                     "the closed item; without it the change stays out")
+
+cb = sub.add_parser("combine", help="bring workers' changes into this log "
+                                    "and report each change and conflict")
+cb.set_defaults(fn=cmd_combine)
+cb.add_argument("files", nargs="+", metavar="[NAME=]FILE",
+                help="a worker's event log; NAME is how the report names it")
 
 wa = sub.add_parser("wiki-add"); wa.set_defaults(fn=cmd_wiki_add)
 wa.add_argument("file")
 wa.add_argument("--key", required=True)
 wa.add_argument("--title", required=True)
 
+wr = sub.add_parser(
+    "wiki-record",
+    description="Record a successful wiki publish in the JSONL ledger. "
+                "The wiki-publish skill pushes the page; this writes url/rev/"
+                "hashes. Never hand-edit .work/published.jsonl.")
+wr.set_defaults(fn=cmd_wiki_record)
+wr.add_argument("--key", required=True)
+wr.add_argument("--source")
+wr.add_argument("--title")
+wr.add_argument("--url")
+wr.add_argument("--rev")
+wr.add_argument("--source-hash", dest="source_hash")
+wr.add_argument("--render-hash", dest="render_hash")
+wr.add_argument("--page-id", dest="page_id")
+wr.add_argument("--doc-type", dest="doc_type")
+wr.add_argument("--truth-state", dest="truth_state")
+wr.add_argument("--canonical-key", dest="canonical_key")
+wr.add_argument("--null-url", dest="null_url", action="store_true",
+                help="explicitly store url: null (register-style)")
+
+wg = sub.add_parser(
+    "wiki-get",
+    description="Fold the published.jsonl ledger. One key, or every page "
+                "as a JSON dict (the shape wiki-publish used to read from "
+                "published.json).")
+wg.set_defaults(fn=cmd_wiki_get)
+wg.add_argument("key", nargs="?")
+
+wp = sub.add_parser(
+    "wiki-plan",
+    description="Publish dispatcher: frozen-guard + render-hash skip. "
+                "Reads the ia-render manifest and the folded ledger; prints "
+                "JSON {publish, skip, frozen_violations}. Exit 1 on frozen "
+                "source_hash drift — do not publish. wiki-publish runs this "
+                "instead of hashing files.")
+wp.set_defaults(fn=cmd_wiki_plan)
+wp.add_argument("--manifest", default=published.MANIFEST,
+                help="publish-manifest.json (from worklog ia-render)")
+
+tr = sub.add_parser(
+    "triggers",
+    description="Per-event artifact routing from .work/config.yml. "
+                "Prints JSON {event, actions} for one event, or every "
+                "event as a dict. Skills and the CI jobs read this "
+                "instead of hardcoding when to ticket-sync / wiki-publish "
+                "/ regenerate docs. Missing keys fall back to defaults "
+                "and the legacy knobs (release.sync_docs, "
+                "sync.push_on_capture, status.publish).")
+tr.set_defaults(fn=cmd_triggers)
+tr.add_argument("event", nargs="?", choices=list(triggers.EVENTS),
+                help="plan-capture | pr-open | pr-merge | release | status-report")
+
 l = sub.add_parser("list"); l.set_defaults(fn=cmd_list); l.add_argument("--all", action="store_true")
+ck = sub.add_parser(
+    "checkpoint",
+    description="Append a checkpoint to the item. Refuses two next actions, "
+                "a bare artifact number, a secret, or a blocker with no link, "
+                "and writes nothing when it refuses.")
+ck.set_defaults(fn=cmd_checkpoint)
+ck.add_argument("item")
+ck.add_argument("--url", required=True, help="absolute URL of the artifact")
+ck.add_argument("--sha", required=True, help="full revision of the artifact")
+ck.add_argument("--baseline-revision", required=True,
+                help="full revision that last ran the smoke check")
+ck.add_argument("--baseline-command", required=True)
+ck.add_argument("--baseline-result", required=True, choices=["green", "red"])
+ck.add_argument("--baseline-detail", default="")
+ck.add_argument("--baseline-ran-at", default=None)
+ck.add_argument("--next-action", action="append", default=None,
+                help="the one next action; repeat the flag and the write is refused")
+ck.add_argument("--blocker", action="append", default=None,
+                help="the one blocker, instead of a next action")
+ck.add_argument("--blocker-link", default="")
+ck.add_argument("--cleared-by", default="")
+ck.add_argument("--evidence-check", action="append", default=None,
+                help="evidence check name; pair with --evidence-result "
+                     "and --evidence-revision, once per row")
+ck.add_argument("--evidence-result", action="append", default=None)
+ck.add_argument("--evidence-revision", action="append", default=None,
+                help="full revision the evidence row ran on")
+ck.add_argument("--claim-holder", default="")
+ck.add_argument("--claim-reader", default="")
+ck.add_argument("--claim-match", default="", choices=["", "true", "false"])
+ck.add_argument("--claim-link", default="",
+                help="absolute URL of the claim record")
+ck.add_argument("--claim-as-of", default="",
+                help="when the claim was last brought back")
+ck.add_argument("--gate-name", action="append", default=None,
+                help="gate; pair with --gate-link and --gate-as-of")
+ck.add_argument("--gate-link", action="append", default=None)
+ck.add_argument("--gate-as-of", action="append", default=None,
+                help="when that gate was last brought back")
+ck.add_argument("--gate-state", action="append", default=None,
+                choices=["pending", "passed"],
+                help="pending or passed, once per gate; omitted means "
+                     "every gate is pending")
+ck.add_argument("--gate-revision", action="append", default=None,
+                help="full revision the gate passed on, once per gate "
+                     "when given; required for a passed gate")
+ck.add_argument("--prereq-id", action="append", default=None,
+                help="prerequisite; pair with --prereq-state and --prereq-link")
+ck.add_argument("--prereq-state", action="append", default=None)
+ck.add_argument("--prereq-link", action="append", default=None)
+ck.add_argument("--verdict-kind", action="append", default=None,
+                choices=["verdict", "approval"],
+                help="verdict or approval; pair with --verdict-by, "
+                     "--verdict-result, and --verdict-revision")
+ck.add_argument("--verdict-by", action="append", default=None,
+                help="who gave the verdict or approval")
+ck.add_argument("--verdict-result", action="append", default=None)
+ck.add_argument("--verdict-revision", action="append", default=None,
+                help="full revision it covers; empty covers nothing")
+ck.add_argument("--override-gate", default=None, metavar="REASON",
+                help="record a next action even though the last read said "
+                     "not permitted; the reason, who and when are logged "
+                     "on the checkpoint (#149)")
+ck.add_argument("--factory-spec", default="",
+                help="workflow definition this stage belongs to (#156)")
+ck.add_argument("--factory-revision", default="",
+                help="revision of the consuming workflow definition")
+ck.add_argument("--factory-stage", default="")
+ck.add_argument("--factory-import", action="append", default=None,
+                metavar="NAME=RESOLVED",
+                help="an imported worker or blueprint and the version or "
+                     "digest it resolved to on this run; repeat per import")
+ck.add_argument("--factory-gate", action="append", default=None,
+                help="a gate that applied on this run; repeat per gate")
+
+dg = sub.add_parser(
+    "delegate",
+    description="HH-S-013. Create subtasks under a parent, each naming the "
+                "parent, its holder, and an empty checkpoint. An unknown "
+                "holder is refused and nothing is written.")
+dg.set_defaults(fn=cmd_delegate)
+dg.add_argument("parent")
+dg.add_argument("--title", action="append", help="subtask title; pair with --holder")
+dg.add_argument("--holder", action="append",
+                help="who holds it; must be in handoff.workers, or, when "
+                     "that is not configured, a worker the log has seen")
+
+kn = sub.add_parser(
+    "keep-next",
+    description="Keep a tracker correction of the next action. Copies the "
+                "latest checkpoint and changes only that text.")
+kn.set_defaults(fn=cmd_keep_next)
+kn.add_argument("item")
+kn.add_argument("--text", required=True)
+kn.add_argument("--edited-by", dest="edited_by", default="",
+                help="who edited the tracker text; recorded on the checkpoint")
+
 s = sub.add_parser("show"); s.set_defaults(fn=cmd_show); s.add_argument("item")
+s.add_argument("--require-permitted", action="store_true",
+               help="exit 2 when the next action is not permitted")
+s.add_argument("--factory-import", action="append", default=None,
+               metavar="NAME=RESOLVED",
+               help="what an import resolves to now, on resume; evidence "
+                    "recorded for another resolution does not cover it")
+sm = sub.add_parser(
+    "smoke",
+    description="Re-run the recorded smoke check at the baseline revision. "
+                "The checkpoint names the check. The command is the one "
+                ".work/config.yml defines under handoff.checks.")
+sm.set_defaults(fn=cmd_smoke)
+sm.add_argument("item")
+sm.add_argument("--record", action="store_true",
+                help="append the result as the checkpoint's baseline")
+sc = sub.add_parser(
+    "session-check",
+    description="FR-032. Name each ticket still in progress that this "
+                "session changed, and whether the session recorded a "
+                "checkpoint on it. Exits 1 when any has none.")
+sc.set_defaults(fn=cmd_session_check)
+sc.add_argument("--since", help="commit the session started from "
+                                "(default: the session registry's base, "
+                                "else HEAD)")
+sc.add_argument("--session", help="session id from the hook payload")
+sc.add_argument("--record", action="store_true",
+                help="mark each ticket without a checkpoint so the ticket "
+                     "and the next session show it")
 sub.add_parser("fold").set_defaults(fn=cmd_fold)
 
 pc = sub.add_parser(
@@ -1526,12 +2994,18 @@ st.add_argument("--force", action="store_true")
 
 sy = sub.add_parser("sync"); sy.set_defaults(fn=cmd_sync)
 sy.add_argument("--dry-run", dest="dry_run", action="store_true")
+sy.add_argument("--report", dest="dry_run", action="store_true",
+                help="alias of --dry-run: print drift, change nothing")
 sy.add_argument("--keys")
 syg = sy.add_mutually_exclusive_group()
 syg.add_argument("--push-only", dest="push_only", action="store_true")
 syg.add_argument("--pull-only", dest="pull_only", action="store_true")
 sy.add_argument("--retry-base-delay", dest="retry_base_delay", type=float,
                 default=0.5, metavar="SECONDS")
+sy.add_argument("--explain", metavar="ULID",
+                help="which key source answers for one item; changes nothing")
+sy.add_argument("--force", action="store_true",
+                help="push even when ticketing.sync_owner is ci (#413)")
 
 adp = sub.add_parser(
     "adopt",
@@ -1561,6 +3035,9 @@ dd.add_argument("--dry-run", dest="dry_run", action="store_true",
 dd.add_argument("--collapse-agreed", dest="collapse_agreed",
                 action="store_true",
                 help="close extras in agreed groups; re-link the survivor")
+dd.add_argument("--check", action="store_true",
+                help="exit 1 when any agreed duplicate group exists; "
+                     "CI gate behind ticketing.ci_dedupe_check (#413)")
 dd.add_argument("--show-conflicts", dest="show_conflicts",
                 action="store_true",
                 help="include mixed-state groups in the report "
