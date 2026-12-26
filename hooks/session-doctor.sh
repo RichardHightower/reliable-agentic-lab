@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Plugin hooks fire in every session; silence outside worklog repos.
-[ -x bin/worklog ] || exit 0
+[ -x bin/wiki-ticket/worklog ] || exit 0
 
 # Stamp the commit this session starts from, before anything else. The Stop
 # hook diffs .work/todo.jsonl against it, so a session that records its items
@@ -10,7 +10,7 @@
 # HEAD-based fallback.
 printf '%s' "$(cat)" | python3 -c '
 import json, os, sys
-sys.path.insert(0, os.path.join(os.getcwd(), "bin"))
+sys.path.insert(0, os.path.join(os.getcwd(), "bin", "wiki-ticket"))
 try:
     sid = json.load(sys.stdin).get("session_id")
 except Exception:
@@ -21,6 +21,21 @@ try:
 except Exception:
     pass
 ' 2>/dev/null || true
+
+# Auto-repair clone wiring. Two idempotent git config lines. The Catch-22
+# is that pre-commit would self-heal merge.ours.driver, but pre-commit never
+# runs until core.hooksPath is set — so SessionStart has to do it.
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git config merge.ours.driver true 2>/dev/null || true
+  git_dir=$(cd "$(git rev-parse --git-dir)" 2>/dev/null && pwd -P || true)
+  common=$(cd "$(git rev-parse --git-common-dir)" 2>/dev/null && pwd -P || true)
+  hooks_abs="$(pwd -P)/hooks"
+  if [ -n "$git_dir" ] && [ -n "$common" ] && [ "$git_dir" != "$common" ] && [ -d "$hooks_abs" ]; then
+    git config core.hooksPath "$hooks_abs" 2>/dev/null || true
+  elif [ -d hooks ]; then
+    git config core.hooksPath hooks 2>/dev/null || true
+  fi
+fi
 
 # doctor-lite: read-only, never blocks, reports only failures. Healthy → no output.
 fails=()
@@ -46,6 +61,34 @@ if [ -n "$installed" ] && [ -f "$manifest" ]; then
   if [ -n "$plugin_v" ] && [ "$installed" != "$plugin_v" ]; then
     fails+=("version skew: repo $installed vs plugin $plugin_v — /worklog:init to upgrade")
   fi
+fi
+
+# #413: a CI-owned repo syncs tickets from the worklog-compact job. Say so once
+# per session, so nobody reaches for a manual `worklog sync` and races it.
+if [ -f .work/config.yml ] && awk '
+  /^ticketing:/ {f=1; next} /^[^ \t]/ {f=0}
+  f && /^[ \t]+sync_owner:[ \t]*ci([ \t#]|$)/ {found=1}
+  END {exit !found}' .work/config.yml; then
+  fails+=("note: ticketing.sync_owner is ci — the worklog-compact job pushes ticket sync; a manual 'worklog sync' needs --force")
+fi
+
+# FR-032: the session-end check marked tickets left in progress with no
+# checkpoint. Tell the session that opens next, which is the coordinator's
+# first chance to see it.
+missing=$(python3 -c '
+import os, sys
+sys.path.insert(0, os.path.join(os.getcwd(), "bin", "wiki-ticket"))
+try:
+    from fold import fold
+    items = fold((".work/todo.jsonl", ".work/done.jsonl")).items.values()
+    ids = sorted(i["id"][:8] for i in items
+                 if i.get("checkpoint_missing") and i.get("status") == "in_progress")
+    print(", ".join(ids))
+except Exception:
+    print("")
+' 2>/dev/null)
+if [ -n "$missing" ]; then
+  fails+=("no checkpoint from the last session on: $missing — ask the coordinator, or record one with 'worklog checkpoint'")
 fi
 
 [ "${#fails[@]}" -eq 0 ] && exit 0
