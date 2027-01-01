@@ -56,7 +56,60 @@ $(echo "$conflicted" | sed 's/^/  /')
 Resolve them, re-stage, and commit again."
 fi
 
-for f in .work/todo.jsonl .work/done.jsonl .work/archive.jsonl; do
+# summarize-archive moves entries from the archive to the summary. A commit
+# with the shorter archive and without the summary drops them for everyone
+# else, and `git add -u` makes that commit on the first run, when the summary
+# is still untracked. This looks at the summary only, not at what left the
+# archive: compaction takes reopened items out of the archive on purpose.
+archive=.work/archive.jsonl
+summary=.work/archive-summary.md
+summary_gone() {
+  # Never advise restoring the summary alone: the committed one can be older
+  # than the staged archive, and then lacks what the last run moved.
+  if [ -n "${WORKLOG_MERGE_COMMIT:-}" ] || [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
+    fail "this merge would land without $summary, which holds the entries that left the archive. Run: git merge --abort, bring the file back on the branch that deleted it, then merge again"
+  fi
+  # An uncommitted compaction moved entries from done.jsonl to the archive, so
+  # the archive of the last commit lacks them. Then all four go back together.
+  # tests/test_retention.py runs these steps, as printed, in every state.
+  files="$archive $summary"; after=""; restore=""
+  if [ -n "$(git status --porcelain -- .work/done.jsonl)" ]; then
+    files=".work/todo.jsonl .work/done.jsonl $files"
+    after="
+A compaction ran since the last commit, and these steps undo it. Record again, from the copy, each change made to the log after it. Then run git add -A .work again."
+  fi
+  for f in $files; do
+    if git cat-file -e "HEAD:$f" 2>/dev/null; then restore="$restore $f"; fi
+  done
+  if [ -n "$restore" ]; then
+    restore="
+  git restore --source=HEAD --staged --worktree$restore && \\"
+  else
+    after="
+The last commit has neither file, so nothing is restored from it. If items are missing, restore .work/done.jsonl from an earlier commit: git log -- .work/done.jsonl"
+  fi
+  # One command joined by &&: when the copy fails, nothing may be restored.
+  # mktemp is a step of its own, because `cp -R .work ""` succeeds.
+  # `git add -A` also drops a staged summary that no longer exists.
+  fail "$summary is deleted or missing. It holds the entries that left the archive. Copy the logs, put them back together, and move the entries again. Run this as one command. If the copy fails, nothing changes: use another folder for it.
+  copy=\$(mktemp -d ../work-log-copy.XXXXXX) && \\
+  cp -R .work \"\$copy\" && \\$restore
+  bin/wiki-ticket/worklog summarize-archive && \\
+  git add -A .work$after"
+}
+# --no-renames: a summary that was moved away is deleted too.
+[ -z "$(git diff --cached --no-renames --name-only --diff-filter=D -- "$summary")" ] || summary_gone
+if ! git diff --cached --quiet -- "$archive"; then
+  if git ls-files --error-unmatch -- "$summary" >/dev/null 2>&1; then
+    [ -f "$summary" ] || summary_gone
+    git diff --quiet -- "$summary" || \
+      fail "$archive is staged, but the changes to $summary are not. Entries that left the archive would be missing from this commit. Run: git add -f $archive $summary"
+  elif [ -f "$summary" ]; then
+    fail "$archive is staged, but the new file $summary is not. Entries that left the archive would be missing from this commit. Run: git add -f $archive $summary"
+  fi
+fi
+
+for f in .work/todo.jsonl .work/done.jsonl .work/archive.jsonl .work/archive-summary.md; do
   [ -f "$f" ] || continue
 
   # The trailing-newline invariant. Without it, union merge fuses the last line
@@ -68,7 +121,7 @@ for f in .work/todo.jsonl .work/done.jsonl .work/archive.jsonl; do
 import json, sys
 ok = True
 for n, line in enumerate(open(sys.argv[1]), 1):
-    if not line.strip():
+    if not line.strip() or (sys.argv[1].endswith("/archive-summary.md") and line.startswith("#")):
         continue
     try:
         ev = json.loads(line)

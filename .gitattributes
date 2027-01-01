@@ -4,3 +4,4 @@
 .work/published.jsonl merge=union
 docs/roadmap.md merge=ours
 docs/.index/** merge=ours
+.work/archive-summary.md merge=union

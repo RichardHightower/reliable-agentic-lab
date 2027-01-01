@@ -35,11 +35,11 @@ from fold import (fold, FoldResult, read_lines, dedupe_and_sort, external_owners
                   OPEN_STATUSES, CLOSED_STATUSES, LEGACY_TYPE_MAP)
 
 LOG = ".work/todo.jsonl"
-PATHS = (".work/todo.jsonl", ".work/done.jsonl", ".work/archive.jsonl")
+PATHS = (".work/todo.jsonl", ".work/done.jsonl", ".work/archive.jsonl", ".work/archive-summary.md")
 MAX_BODY = 2048  # body UTF-8 bytes; derived from PIPE_BUF (section 8.3). Not a setting.
 MAX_LINE = 4096  # POSIX PIPE_BUF; the whole encoded event must fit for atomicity.
 LOCK = ".work/.lock"
-VERSION = "0.25.3"  # kept in step with plugin/.claude-plugin/plugin.json by tests/test_plugin.py
+VERSION = "0.25.4"  # kept in step with plugin/.claude-plugin/plugin.json by tests/test_plugin.py
 
 
 _warned_concurrent = False
@@ -2128,6 +2128,18 @@ def cmd_ia_inventory(a):
     print(f"ia: {total} docs inventoried ({mix}) -> {ia.INVENTORY}")
 
 
+def cmd_summarize_archive(a):
+    import compact
+    try:
+        count = compact.summarize_archive(months=a.months)
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        sys.exit(f"worklog: summarize-archive: {error}")
+    print(f"Moved {count} archive entries to .work/archive-summary.md")
+    if count:
+        print("Commit both files together:\n"
+              "  git add -f .work/archive.jsonl .work/archive-summary.md")
+
+
 def cmd_compact(a):
     if not a.yes:
         sys.exit("worklog: compaction runs in CI on main (spec §7); "
@@ -2934,6 +2946,9 @@ rr.add_argument("--no-viz", dest="no_viz", action="store_true",
                 help="alias for --viz=none")
 rs = sub.add_parser("roadmap-snapshot"); rs.set_defaults(fn=cmd_roadmap_snapshot)
 rs.add_argument("--name")
+sa = sub.add_parser("summarize-archive", help="Move older archive entries to Markdown")
+sa.set_defaults(fn=cmd_summarize_archive)
+sa.add_argument("--months", type=int, default=2, help="Calendar months to retain (default: 2)")
 co = sub.add_parser("compact"); co.set_defaults(fn=cmd_compact)
 co.add_argument("--yes", action="store_true")
 
