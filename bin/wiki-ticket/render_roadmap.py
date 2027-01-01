@@ -24,7 +24,7 @@ PATHS = (".work/todo.jsonl", ".work/done.jsonl")
 # Folded together with PATHS (#201): rows, counts, source_hash and the
 # provenance stamp are a function of todo+done+archive, so moving a closed
 # snapshot from done.jsonl into the archive (an eviction) changes nothing.
-ARCHIVE_PATHS = (".work/archive.jsonl",)
+ARCHIVE_PATHS = (".work/archive.jsonl", ".work/archive-summary.md")
 KINDS = ("feature", "bug", "ops", "triage")  # fixed order: deterministic mix
 # ponytail: paths hardcoded to spec defaults; parse .work/config.yml when
 # someone actually changes paths: (stdlib has no yaml).

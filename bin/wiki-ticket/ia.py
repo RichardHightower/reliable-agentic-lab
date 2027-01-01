@@ -30,7 +30,7 @@ LEDGER = ".work/published.jsonl"  # folded via published.load(); leftover .json 
 # every plan they belonged to flips back to "planned" and the nightly
 # compaction PR fails pre-commit on sidecar drift. Derived IA metadata must
 # not depend on where compaction happened to file an item.
-LOG_PATHS = (".work/todo.jsonl", ".work/done.jsonl", ".work/archive.jsonl")
+LOG_PATHS = (".work/todo.jsonl", ".work/done.jsonl", ".work/archive.jsonl", ".work/archive-summary.md")
 INDEX_DIR = "docs/.index"
 INVENTORY = os.path.join(INDEX_DIR, "_inventory.json")
 
